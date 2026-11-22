@@ -1,9 +1,13 @@
 package net.trillia.stellar.desktop
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -15,18 +19,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isBackPressed
+import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.ui.NavDisplay
 import net.trillia.stellar.AppColors
 import net.trillia.stellar.DevicesManager
 import net.trillia.stellar.InspectPane
@@ -36,19 +44,6 @@ import org.jetbrains.compose.resources.Font
 import stellar.shared.generated.resources.Res
 import stellar.shared.generated.resources.tahoma
 import uniffi.stellar.Core
-import uniffi.stellar_graph.EntityKind
-
-sealed class ScreenSelection {
-    data class Entity(
-        val kind: EntityKind,
-    ) : ScreenSelection()
-
-    data object Import : ScreenSelection()
-
-    data object Schema : ScreenSelection()
-
-    data object Sessions : ScreenSelection()
-}
 
 @Composable
 fun Mainframe(
@@ -56,39 +51,126 @@ fun Mainframe(
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
 ) {
-    var sel: ScreenSelection? by remember { mutableStateOf(null) }
-    return Column {
+    val backStack = remember { mutableStateListOf<Route>(SessionsRoute) }
+    val forwardStack = remember { mutableStateListOf<Route>() }
+
+    val handleNavigate = fun(route: Route) {
+        if (backStack.lastOrNull() == route) {
+            return
+        }
+
+        backStack.add(route)
+        forwardStack.clear()
+    }
+
+    val handleBack = fun() {
+        if (backStack.size == 1) {
+            return
+        }
+
+        val prev = backStack.removeLastOrNull()
+        if (prev != null) {
+            forwardStack.add(prev)
+        }
+    }
+
+    val handleForward = fun() {
+        if (forwardStack.isEmpty()) {
+            return
+        }
+
+        val next = forwardStack.removeLastOrNull()
+        if (next != null) {
+            backStack.add(next)
+        }
+    }
+
+    val currentRoute = backStack.lastOrNull() ?: EmptyRoute
+
+    return Column(
+        Modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.type == PointerEventType.Press && event.buttons.isBackPressed) {
+                        event.changes.forEach { it.consume() }
+                        handleBack()
+                    } else if (event.type == PointerEventType.Press && event.buttons.isForwardPressed) {
+                        event.changes.forEach { it.consume() }
+                        handleForward()
+                    }
+                }
+            }
+        },
+    ) {
         Topbar()
         Row {
-            Sidebar(schemaManager, sel, setSel = { sel = it })
-            // And now the screen
-            when (sel) {
-                is ScreenSelection.Entity -> {
-                    InspectPane(
-                        core = core,
-                        schemaManager = schemaManager,
-                        (sel as ScreenSelection.Entity).kind,
-                    )
-                }
+            Sidebar(schemaManager, currentRoute = currentRoute, onNavigate = handleNavigate)
 
-                ScreenSelection.Import -> {
-                    Importer(core = core)
-                }
+            NavDisplay(
+                backStack = backStack,
+                onBack = handleBack,
+                entryProvider = { key ->
+                    when (key) {
+                        is EntityTableRoute -> {
+                            NavEntry(key) {
+                                RouteWrapper {
+                                    InspectPane(
+                                        core = core,
+                                        schemaManager = schemaManager,
+                                        key.entityKind,
+                                    )
+                                }
+                            }
+                        }
 
-                ScreenSelection.Schema -> {
-                    SchemaEditor(core, schemaManager)
-                }
+                        is ImportRoute -> {
+                            NavEntry(key) {
+                                RouteWrapper {
+                                    Importer(core = core)
+                                }
+                            }
+                        }
 
-                ScreenSelection.Sessions -> {
-                    SessionsScreen(
-                        core = core,
-                        devicesManager = devicesManager,
-                    )
-                }
+                        is SchemaRoute -> {
+                            NavEntry(key) {
+                                RouteWrapper {
+                                    SchemaEditor(core, schemaManager)
+                                }
+                            }
+                        }
 
-                null -> {}
-            }
+                        is SessionsRoute -> {
+                            NavEntry(key) {
+                                RouteWrapper {
+                                    SessionsScreen(
+                                        core = core,
+                                        devicesManager = devicesManager,
+                                    )
+                                }
+                            }
+                        }
+
+                        else -> {
+                            NavEntry(EmptyRoute) {
+                                RouteWrapper {
+                                    Text("Unknown route")
+                                }
+                            }
+                        }
+                    }
+                },
+            )
         }
+    }
+}
+
+// Navigation can show multiple routes on screen at once, so we need to render the background in
+// each one
+@Composable
+fun RouteWrapper(content: @Composable () -> Unit) {
+    Box(Modifier.background(AppColors.Background)) {
+        content()
     }
 }
 
@@ -98,8 +180,8 @@ fun Topbar() = Row(Modifier.fillMaxWidth().height(60.dp).background(Color.hsl(0.
 @Composable
 fun Sidebar(
     schemaManager: SchemaManager,
-    sel: ScreenSelection?,
-    setSel: (ScreenSelection) -> Unit,
+    currentRoute: Route,
+    onNavigate: (Route) -> Unit,
 ) {
     val schemaNullable by schemaManager.schemaState.collectAsState()
 
@@ -110,38 +192,25 @@ fun Sidebar(
         schema.graph.entities.forEach {
             SidebarItem(
                 it.value.name,
-                isSelected =
-                    when (sel) {
-                        is ScreenSelection.Entity -> sel.kind == it.key
-                        else -> false
-                    },
-                onClick = { setSel(ScreenSelection.Entity(it.key)) },
+                isSelected = currentRoute is EntityTableRoute && currentRoute.entityKind == it.key,
+                onClick = { onNavigate(EntityTableRoute(it.key)) },
             )
         }
         SidebarTitle("More items")
         SidebarItem(
             "Import",
-            when (sel) {
-                is ScreenSelection.Import -> true
-                else -> false
-            },
-            onClick = { setSel(ScreenSelection.Import) },
+            isSelected = currentRoute is ImportRoute,
+            onClick = { onNavigate(ImportRoute) },
         )
         SidebarItem(
             "Schema",
-            when (sel) {
-                is ScreenSelection.Schema -> true
-                else -> false
-            },
-            onClick = { setSel(ScreenSelection.Schema) },
+            isSelected = currentRoute is SchemaRoute,
+            onClick = { onNavigate(SchemaRoute) },
         )
         SidebarItem(
             "Sessions",
-            when (sel) {
-                is ScreenSelection.Sessions -> true
-                else -> false
-            },
-            onClick = { setSel(ScreenSelection.Sessions) },
+            isSelected = currentRoute is SessionsRoute,
+            onClick = { onNavigate(SessionsRoute) },
         )
     }
 }

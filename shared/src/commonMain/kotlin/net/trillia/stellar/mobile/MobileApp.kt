@@ -17,6 +17,15 @@ fun MobileApp(
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
 ) {
+//    val handleNavigate = fun(route: Route) {
+//        val existingIndex = backStack.indexOfFirst { it == route }
+//        if (existingIndex == -1) {
+//            backStack.add(route)
+//        } else {
+//            backStack.subList(existingIndex + 1, backStack.size).clear()
+//        }
+//    }
+
     MobileTheme {
         Column(
             modifier =
