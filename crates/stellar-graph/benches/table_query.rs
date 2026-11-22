@@ -5,7 +5,7 @@ use stellar_graph::{
         AttributeKind, AuthorId, EntityId, EntityKind, RelationId, RelationKind, Timestamp, Value,
         Version,
     },
-    query::plan::{OutputIndex, TableQuery},
+    query::plan::{OutputIndex, TableQuery, TableQueryRows},
     store::{
         EntityAttributeValue, EntityMetadataValue, RelationAttributeValue, RelationMetadataValue,
         Store,
@@ -155,7 +155,7 @@ fn build_dataset(song_count: usize) -> (Store, TableQuery) {
     }
 
     let query = TableQuery {
-        entity: song,
+        rows: TableQueryRows::Kind(song),
         id: None,
         attributes: HashMap::from([(song_title, OutputIndex(0))]),
         outgoing_relation_attributes: HashMap::from([(song_artist, HashMap::new())]),

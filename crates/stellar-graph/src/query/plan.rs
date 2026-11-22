@@ -1,8 +1,9 @@
 use crate::{
-    entity::{AttributeKind, EntityKind, RelationKind, Value},
+    entity::{AttributeKind, EntityId, EntityKind, RelationKind, Value},
     query::exec::{
-        CollectRelationAttributesOp, ExecutionContext, Op, RelationJoinDirection,
-        RelationMergeJoinOp, RelationNestedLoopJoinOp, ScanEntityKindOp, SlotIndex, SlotValue,
+        CollectRelationAttributesOp, ExecutionContext, GetEntityOp, Op, RelationJoinDirection,
+        RelationMergeJoinOp, RelationNestedLoopJoinOp, ScanEntityKindOp, ScanRelatedEntitiesOp,
+        SlotIndex, SlotValue,
     },
     store::Store,
 };
@@ -14,9 +15,34 @@ use std::{
 // TODO: choose merge join vs nested loop join using selectivity heuristic
 const USE_MERGE_JOIN: bool = true;
 
+/// The rows to include in a [`TableQuery`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum TableQueryRows {
+    /// Entities of a kind.
+    Kind(EntityKind),
+    /// A single entity by ID.
+    Entity(EntityId),
+    /// Entities related to `entity` by `relation`.
+    ///
+    /// Returns one row per relation. If an entity is related to `entity` multiple times by `relation`,
+    /// the entity will be returned multiple times, with each `relation_id` and `relation_attributes`.
+    Related {
+        entity: EntityId,
+        relation: RelationKind,
+        /// The direction of `relation`, from `entity` to the related entities.
+        direction: RelationJoinDirection,
+        /// The kind of the related entities.
+        other_kind: EntityKind,
+        /// Output for the relation's id.
+        relation_id: Option<OutputIndex>,
+        /// Outputs for attributes of the relation.
+        relation_attributes: HashMap<AttributeKind, OutputIndex>,
+    },
+}
+
 #[derive(uniffi::Record)]
 pub struct TableQuery {
-    pub entity: EntityKind,
+    pub rows: TableQueryRows,
 
     /// The scanned entity's own id
     pub id: Option<OutputIndex>,
@@ -182,15 +208,73 @@ impl TableQuery {
         let mut relation_others = HashMap::new();
         let mut relation_deleteds = HashMap::new();
 
-        // Build base entity scan op
-        let entity_scan = ScanEntityKindOp::new(
-            &store,
-            self.entity,
-            entity_id,
-            entity_deleted,
-            entity_attributes,
-        );
-        let mut prev_op: Box<dyn Op> = Box::new(entity_scan);
+        // Slots identifying a row. When rows are per relation (`TableQueryRows::Related`),
+        // the relation ID is also included so that rows for the same entity stay separate.
+        let mut row_keys = vec![entity_id];
+
+        // Build base op producing the rows
+        let mut prev_op: Box<dyn Op> = match &self.rows {
+            TableQueryRows::Kind(kind) => Box::new(ScanEntityKindOp::new(
+                &store,
+                *kind,
+                entity_id,
+                entity_deleted,
+                entity_attributes,
+            )),
+            TableQueryRows::Entity(entity) => Box::new(GetEntityOp::new(
+                &store,
+                *entity,
+                entity_id,
+                entity_deleted,
+                entity_attributes,
+            )),
+            TableQueryRows::Related {
+                entity,
+                relation,
+                direction,
+                other_kind,
+                relation_id,
+                relation_attributes,
+            } => {
+                // Add row relation ID to row keys
+                let relation_slot = slot();
+                row_keys.push(relation_slot);
+
+                if let Some(output) = relation_id {
+                    output_slots.insert(*output, relation_slot);
+                }
+
+                let relation_attribute_slots = relation_attributes
+                    .iter()
+                    .map(|(&attribute, &output)| {
+                        let slot = slot();
+                        output_slots.insert(output, slot);
+                        (attribute, slot)
+                    })
+                    .collect::<HashMap<_, _>>();
+
+                Box::new(ScanRelatedEntitiesOp::new(
+                    &store,
+                    *entity,
+                    *relation,
+                    *direction,
+                    *other_kind,
+                    entity_id,
+                    entity_deleted,
+                    entity_attributes,
+                    relation_slot,
+                    relation_attribute_slots,
+                ))
+            }
+        };
+
+        // Merge join requires that the base op produces rows in ID order without repeats.
+        // So we can only use it when scanning an entity kind with `TableQueryRows::Kind`.
+        let merge_join_kind = match &self.rows {
+            // TODO: replace USE_MERGE_JOIN with a cost-based heuristic
+            TableQueryRows::Kind(kind) if USE_MERGE_JOIN => Some(*kind),
+            _ => None,
+        };
 
         // Chain relation join and collect ops
         for relation in outgoing_relations {
@@ -208,11 +292,11 @@ impl TableQuery {
                 slot
             });
 
-            let join_op: Box<dyn Op> = if USE_MERGE_JOIN {
+            let join_op: Box<dyn Op> = if let Some(kind) = merge_join_kind {
                 Box::new(RelationMergeJoinOp::new(
                     store.clone(),
                     prev_op,
-                    self.entity,
+                    kind,
                     *relation,
                     RelationJoinDirection::Outgoing,
                     entity_id,
@@ -236,7 +320,7 @@ impl TableQuery {
             prev_op = Box::new(CollectRelationAttributesOp::new(
                 store.clone(),
                 join_op,
-                entity_id,
+                row_keys.clone(),
                 relation_slot,
                 other_slot,
                 outgoing_relation_attributes
@@ -265,11 +349,11 @@ impl TableQuery {
                 slot
             });
 
-            let join_op: Box<dyn Op> = if USE_MERGE_JOIN {
+            let join_op: Box<dyn Op> = if let Some(kind) = merge_join_kind {
                 Box::new(RelationMergeJoinOp::new(
                     store.clone(),
                     prev_op,
-                    self.entity,
+                    kind,
                     *relation,
                     RelationJoinDirection::Incoming,
                     entity_id,
@@ -293,7 +377,7 @@ impl TableQuery {
             prev_op = Box::new(CollectRelationAttributesOp::new(
                 store.clone(),
                 join_op,
-                entity_id,
+                row_keys.clone(),
                 relation_slot,
                 other_slot,
                 incoming_relation_attributes
@@ -457,7 +541,7 @@ mod test {
         },
         query::{
             exec::SlotValue,
-            plan::{OutputIndex, TableQuery},
+            plan::{OutputIndex, TableQuery, TableQueryRows},
         },
         store::{
             EntityAttributeValue, EntityMetadataValue, RelationAttributeValue,
@@ -602,7 +686,7 @@ mod test {
 
         // Albums with album title, song title, track number
         let query = TableQuery {
-            entity: album,
+            rows: TableQueryRows::Kind(album),
             id: None,
             attributes: HashMap::from([(album_title, OutputIndex(0))]),
             outgoing_relation_attributes: HashMap::from([(
@@ -694,7 +778,7 @@ mod test {
 
         // output index 0 is the entity id, used to correlate each row back to the model
         let query = TableQuery {
-            entity: entity_kind,
+            rows: TableQueryRows::Kind(entity_kind),
             id: Some(OutputIndex(0)),
             attributes: attribute_kinds
                 .iter()
@@ -778,7 +862,7 @@ mod test {
         }
 
         let query = TableQuery {
-            entity: entity_kind,
+            rows: TableQueryRows::Kind(entity_kind),
             id: None,
             attributes: HashMap::new(),
             outgoing_relation_attributes: HashMap::from([(

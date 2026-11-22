@@ -34,6 +34,7 @@ import uniffi.stellar_graph.Sort
 import uniffi.stellar_graph.SortDirection
 import uniffi.stellar_graph.TableQuery
 import uniffi.stellar_graph.TableQueryChangeHandler
+import uniffi.stellar_graph.TableQueryRows
 import uniffi.stellar_graph.Value
 import uniffi.stellar_sync.Schema
 import kotlin.math.floor
@@ -629,7 +630,7 @@ fun buildEntityTableQuery(
 
     val query =
         TableQuery(
-            entity = entityKind,
+            rows = TableQueryRows.Kind(entityKind),
             id = entityIdOutputIndex.toUShort(),
             attributes = attributes,
             outgoingRelationAttributes = outgoingRelationAttributes,

@@ -1,6 +1,9 @@
 use crate::{
     entity::{AttributeKind, EntityKind, RelationKind},
-    query::{exec::SlotValue, plan::TableQuery},
+    query::{
+        exec::SlotValue,
+        plan::{TableQuery, TableQueryRows},
+    },
     store::{Store, StoreChange},
 };
 use std::{
@@ -81,8 +84,28 @@ impl Dependency {
 fn dependencies_for_table_query(query: &TableQuery) -> HashSet<Dependency> {
     let mut dependencies = HashSet::new();
 
-    // Always requires scanning entity metadata for the queried entity kind
-    dependencies.insert(Dependency::EntityMetadata(query.entity));
+    // Always requires reading entity metadata for the row entities
+    match &query.rows {
+        TableQueryRows::Kind(kind) => {
+            dependencies.insert(Dependency::EntityMetadata(*kind));
+        }
+        TableQueryRows::Entity(entity) => {
+            dependencies.insert(Dependency::EntityMetadata(entity.kind()));
+        }
+        TableQueryRows::Related {
+            relation,
+            other_kind,
+            relation_attributes,
+            ..
+        } => {
+            dependencies.insert(Dependency::RelationIndex(*relation));
+            dependencies.insert(Dependency::EntityMetadata(*other_kind));
+
+            for &attribute in relation_attributes.keys() {
+                dependencies.insert(Dependency::RelationAttribute(attribute));
+            }
+        }
+    }
 
     // Querying attributes requires scanning entity attributes
     for &attribute in query.attributes.keys() {
@@ -296,7 +319,7 @@ mod test {
             .expect("should update");
 
         let query = TableQuery {
-            entity: entity_kind,
+            rows: TableQueryRows::Kind(entity_kind),
             id: None,
             attributes: HashMap::from([(attribute, OutputIndex(0))]),
             outgoing_relation_attributes: HashMap::new(),
@@ -349,7 +372,7 @@ mod test {
         let attribute = AttributeKind::random();
 
         let query = TableQuery {
-            entity: entity_kind,
+            rows: TableQueryRows::Kind(entity_kind),
             id: None,
             attributes: HashMap::from([(attribute, OutputIndex(0))]),
             outgoing_relation_attributes: HashMap::new(),

@@ -195,6 +195,246 @@ impl Debug for ScanEntityKindOp {
     }
 }
 
+/// Gets a single entity by id, returning (id, deleted, ...attrs) like [`ScanEntityKindOp`].
+///
+/// Returns no rows if the entity is missing.
+pub struct GetEntityOp {
+    store: Store,
+    /// The entity to get. Consumed by the first call to `next()`.
+    entity: Option<EntityId>,
+
+    id_output: SlotIndex,
+    deleted_output: SlotIndex,
+    attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+}
+
+impl GetEntityOp {
+    pub fn new(
+        store: &Store,
+
+        entity: EntityId,
+
+        id_output: SlotIndex,
+        deleted_output: SlotIndex,
+        attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+    ) -> Self {
+        Self {
+            store: store.clone(),
+            entity: Some(entity),
+
+            id_output,
+            deleted_output,
+            attribute_outputs,
+        }
+    }
+}
+
+impl Op for GetEntityOp {
+    fn next(&mut self, ctx: &mut ExecutionContext) -> Option<()> {
+        let entity = self.entity.take()?;
+
+        fill_entity_slots(
+            ctx,
+            &self.store,
+            entity,
+            self.id_output,
+            self.deleted_output,
+            &self.attribute_outputs,
+        )
+        .then_some(())
+    }
+}
+
+impl Debug for GetEntityOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetEntityOp")
+            .field("store", &"<store>")
+            .field("entity", &self.entity)
+            .field("id_output", &self.id_output)
+            .field("deleted_output", &self.deleted_output)
+            .field("attribute_outputs", &self.attribute_outputs)
+            .finish()
+    }
+}
+
+/// Fills the slots for an entity from the store, given an entity ID.
+///
+/// Returns false without modifying the slots if the entity is missing.
+fn fill_entity_slots(
+    ctx: &mut ExecutionContext,
+    store: &Store,
+    entity: EntityId,
+    id_output: SlotIndex,
+    deleted_output: SlotIndex,
+    attribute_outputs: &HashMap<AttributeKind, SlotIndex>,
+) -> bool {
+    let metadata = match store.get_entity_metadata(entity) {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::error!(?e, "error reading entity metadata");
+            return false;
+        }
+    };
+
+    ctx.set_slot(id_output, SlotValue::SVEntityId(entity));
+    ctx.set_slot(
+        deleted_output,
+        SlotValue::SVValue(Value::Bool(metadata.deleted)),
+    );
+
+    // Clear attribute slots so missing attributes don't get the previous entity's values
+    for slot in attribute_outputs.values() {
+        ctx.clear_slot(*slot);
+    }
+
+    for (attribute_kind, attribute_value) in store.scan_entity_attribute_by_id(entity) {
+        if let Some(slot) = attribute_outputs.get(&attribute_kind) {
+            match attribute_value.decode() {
+                Ok(value) => ctx.set_slot(*slot, SlotValue::SVValue(value.value)),
+                Err(e) => {
+                    tracing::error!(?e, "error parsing entity attribute")
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Scans the relations of `relation` related to `entity`, returning one row per relation:
+/// (id, deleted, ...attrs) of the related entity, plus the relation's id and attributes.
+pub struct ScanRelatedEntitiesOp {
+    store: Store,
+    relations: Box<dyn Iterator<Item = (RelationId, RawValue<RelationIndexValue>)>>,
+    other_kind: EntityKind,
+
+    id_output: SlotIndex,
+    deleted_output: SlotIndex,
+    attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+
+    relation_output: SlotIndex,
+    relation_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+}
+
+impl ScanRelatedEntitiesOp {
+    pub fn new(
+        store: &Store,
+
+        entity: EntityId,
+        relation: RelationKind,
+        direction: RelationJoinDirection,
+        other_kind: EntityKind,
+
+        id_output: SlotIndex,
+        deleted_output: SlotIndex,
+        attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+
+        relation_output: SlotIndex,
+        relation_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
+    ) -> Self {
+        let relations: Box<dyn Iterator<Item = (RelationId, RawValue<RelationIndexValue>)>> =
+            match direction {
+                // Outgoing: entity is the source, rows are the targets
+                RelationJoinDirection::Outgoing => {
+                    Box::new(store.scan_relation_source_index_by_id_and_relation(entity, relation))
+                }
+                // Incoming: entity is the target, rows are the sources
+                RelationJoinDirection::Incoming => {
+                    Box::new(store.scan_relation_target_index_by_id_and_relation(entity, relation))
+                }
+            };
+
+        Self {
+            store: store.clone(),
+            relations,
+            other_kind,
+
+            id_output,
+            deleted_output,
+            attribute_outputs,
+
+            relation_output,
+            relation_attribute_outputs,
+        }
+    }
+}
+
+impl Op for ScanRelatedEntitiesOp {
+    fn next(&mut self, ctx: &mut ExecutionContext) -> Option<()> {
+        loop {
+            let (relation, index) = self.relations.next()?;
+
+            let index = match index.decode() {
+                Ok(index) => index,
+                Err(e) => {
+                    tracing::error!(?e, "error parsing relation index");
+                    continue;
+                }
+            };
+
+            // Skip deleted relations and relations where the related entity is not `other_kind`.
+            if index.deleted || index.other.kind() != self.other_kind {
+                continue;
+            }
+
+            if !fill_entity_slots(
+                ctx,
+                &self.store,
+                index.other,
+                self.id_output,
+                self.deleted_output,
+                &self.attribute_outputs,
+            ) {
+                // The related entity is missing
+                continue;
+            }
+
+            ctx.set_slot(self.relation_output, SlotValue::SVRelationId(relation));
+
+            // Clear relation attribute slots so missing attributes don't get the previous
+            // relation's values
+            for slot in self.relation_attribute_outputs.values() {
+                ctx.clear_slot(*slot);
+            }
+
+            if !self.relation_attribute_outputs.is_empty() {
+                for (attribute, value) in self.store.scan_relation_attribute_by_id(relation) {
+                    let Some(slot) = self.relation_attribute_outputs.get(&attribute) else {
+                        continue;
+                    };
+                    match value.decode() {
+                        Ok(value) => ctx.set_slot(*slot, SlotValue::SVValue(value.value)),
+                        Err(e) => {
+                            tracing::error!(?e, "error parsing relation attribute")
+                        }
+                    }
+                }
+            }
+
+            return Some(());
+        }
+    }
+}
+
+impl Debug for ScanRelatedEntitiesOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanRelatedEntitiesOp")
+            .field("store", &"<store>")
+            .field("relations", &"<relations>")
+            .field("other_kind", &self.other_kind)
+            .field("id_output", &self.id_output)
+            .field("deleted_output", &self.deleted_output)
+            .field("attribute_outputs", &self.attribute_outputs)
+            .field("relation_output", &self.relation_output)
+            .field(
+                "relation_attribute_outputs",
+                &self.relation_attribute_outputs,
+            )
+            .finish()
+    }
+}
+
 /// Filters tuples where a slot has a given value.
 ///
 /// TODO: remove this for a more general Filter op
@@ -264,7 +504,7 @@ pub struct RelationNestedLoopJoinOp {
     deleted_output: SlotIndex,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum RelationJoinDirection {
     Incoming,
     Outgoing,
@@ -547,9 +787,10 @@ impl Debug for RelationMergeJoinOp {
 pub struct CollectRelationAttributesOp {
     store: Store,
 
-    grouped: Grouped<EntityId, (RelationId, EntityId)>,
+    /// Groups joined rows by the values of `key_inputs`.
+    grouped: Grouped<Vec<SlotValue>, (RelationId, EntityId)>,
 
-    key_input: SlotIndex,
+    key_inputs: Vec<SlotIndex>,
     relation_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
     other_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
     others_output: Option<SlotIndex>,
@@ -565,44 +806,48 @@ impl CollectRelationAttributesOp {
 
         inner: Box<dyn Op>,
 
-        key_input: SlotIndex,
+        // Slots identifying the row the joined relations belong to.
+        key_inputs: Vec<SlotIndex>,
         relation_input: SlotIndex,
         other_input: SlotIndex,
         relation_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
         other_attribute_outputs: HashMap<AttributeKind, SlotIndex>,
         others_output: Option<SlotIndex>,
     ) -> Self {
-        let grouped = Grouped::new(inner, move |ctx| {
-            let Some(key) = ctx.get_slot(key_input) else {
-                tracing::warn!("CollectRelationAttributesOp read() key slot is None");
-                return None;
-            };
-            let SlotValue::SVEntityId(key) = key else {
-                tracing::warn!("CollectRelationAttributesOp read() key slot is not EntityId");
-                return None;
-            };
+        let grouped = Grouped::new(inner, {
+            let key_inputs = key_inputs.clone();
+            move |ctx| {
+                let mut key = Vec::with_capacity(key_inputs.len());
+                for &slot in &key_inputs {
+                    let Some(value) = ctx.get_slot(slot) else {
+                        tracing::warn!("CollectRelationAttributesOp read() key slot is None");
+                        return None;
+                    };
+                    key.push(value.clone());
+                }
 
-            let Some(relation) = ctx.get_slot(relation_input) else {
-                tracing::warn!("CollectRelationAttributesOp read() relation slot is None");
-                return None;
-            };
-            let SlotValue::SVRelationId(relation) = relation else {
-                tracing::warn!(
-                    "CollectRelationAttributesOp read() relation slot is not RelationId"
-                );
-                return None;
-            };
+                let Some(relation) = ctx.get_slot(relation_input) else {
+                    tracing::warn!("CollectRelationAttributesOp read() relation slot is None");
+                    return None;
+                };
+                let SlotValue::SVRelationId(relation) = relation else {
+                    tracing::warn!(
+                        "CollectRelationAttributesOp read() relation slot is not RelationId"
+                    );
+                    return None;
+                };
 
-            let Some(other) = ctx.get_slot(other_input) else {
-                tracing::warn!("CollectRelationAttributesOp read() other slot is None");
-                return None;
-            };
-            let SlotValue::SVEntityId(other) = other else {
-                tracing::warn!("CollectRelationAttributesOp read() other slot is not EntityId");
-                return None;
-            };
+                let Some(other) = ctx.get_slot(other_input) else {
+                    tracing::warn!("CollectRelationAttributesOp read() other slot is None");
+                    return None;
+                };
+                let SlotValue::SVEntityId(other) = other else {
+                    tracing::warn!("CollectRelationAttributesOp read() other slot is not EntityId");
+                    return None;
+                };
 
-            Some((*key, (*relation, *other)))
+                Some((key, (*relation, *other)))
+            }
         });
 
         Self {
@@ -610,7 +855,7 @@ impl CollectRelationAttributesOp {
 
             grouped,
 
-            key_input,
+            key_inputs,
             relation_attribute_outputs,
             other_attribute_outputs,
             others_output,
@@ -722,7 +967,7 @@ impl Debug for CollectRelationAttributesOp {
         f.debug_struct("CollectRelationAttributesOp")
             .field("store", &"<store>")
             .field("grouped", &self.grouped)
-            .field("key_input", &self.key_input)
+            .field("key_inputs", &self.key_inputs)
             .field(
                 "relation_attribute_outputs",
                 &self.relation_attribute_outputs,
@@ -1365,7 +1610,7 @@ mod test {
         let mut collect_op = CollectRelationAttributesOp::new(
             ctx.store.clone(),
             Box::new(join_op),
-            SlotIndex(0),
+            vec![SlotIndex(0)],
             SlotIndex(2),
             SlotIndex(3),
             HashMap::from([(attribute, SlotIndex(5))]),
