@@ -1,7 +1,8 @@
 package net.trillia.stellar.desktop
 
 import kotlinx.serialization.Serializable
-import uniffi.stellar_graph.EntityKind
+import net.trillia.stellar.EntityId
+import net.trillia.stellar.EntityKind
 
 @Serializable
 object EmptyRoute : Route
@@ -18,6 +19,11 @@ object SessionsRoute : Route
 @Serializable
 data class EntityTableRoute(
     val entityKind: EntityKind,
+) : Route
+
+@Serializable
+data class EntityRoute(
+    val entityId: EntityId,
 ) : Route
 
 interface Route

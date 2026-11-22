@@ -21,6 +21,7 @@ import net.trillia.stellar.EntityId
 import net.trillia.stellar.desktop.table.Table
 import net.trillia.stellar.desktop.table.TableCellText
 import net.trillia.stellar.desktop.table.TableColumnDefinition
+import net.trillia.stellar.desktop.table.TableLayout
 import net.trillia.stellar.formatFloat
 import net.trillia.stellar.isCtrlLikePressed
 import uniffi.stellar.Core
@@ -47,6 +48,8 @@ fun EntityTable(
     selected: SnapshotStateSet<EntityId>,
     onSettingsClick: () -> Unit,
     onPlayEntity: (EntityId) -> Unit,
+    onInspectEntity: (EntityId) -> Unit,
+    layout: TableLayout,
 ) {
     val keyboardModifiers by rememberUpdatedState(LocalWindowInfo.current.keyboardModifiers)
 
@@ -93,6 +96,7 @@ fun EntityTable(
     val data by state.data
 
     Table(
+        layout,
         data,
         state.tableColumns,
         { row ->
@@ -130,6 +134,9 @@ fun EntityTable(
                 ContextMenuItem.Action("Play") {
                     onPlayEntity(entityId)
                 },
+                ContextMenuItem.Action("Inspect") {
+                    onInspectEntity(entityId)
+                },
             )
         },
     )
@@ -137,13 +144,12 @@ fun EntityTable(
 
 class EntityTableState(
     val schema: Schema,
-    val entityKind: EntityKind,
-    val entitySchema: EntitySchema,
+    val rows: TableQueryRows,
     val columns: MutableState<List<EntityTableColumn>>,
     val data: MutableState<List<List<SlotValue?>>>,
 ) {
     val queryAndTableColumns by derivedStateOf {
-        buildEntityTableQuery(schema, entityKind, entitySchema, columns.value)
+        buildEntityTableQuery(schema, rows, columns.value)
     }
     val query: TableQuery
         get() = queryAndTableColumns.first
@@ -153,16 +159,22 @@ class EntityTableState(
     companion object {
         fun start(
             schema: Schema,
-            entityKind: EntityKind,
+            rows: TableQueryRows,
         ): EntityTableState {
-            val entitySchema = schema.graph.entities[entityKind] ?: error("missing entity schema for selected entity kind")
+            val entityKind =
+                when (rows) {
+                    is TableQueryRows.Entity -> rows.v1.entityKind()
+                    is TableQueryRows.Kind -> rows.v1
+                    is TableQueryRows.Related -> rows.otherKind
+                }
+
+            val entitySchema = schema.graph.entities[entityKind] ?: error("missing entity schema")
 
             val initialColumns = buildEntityTableColumns(schema, entityKind, entitySchema)
 
             return EntityTableState(
                 schema,
-                entityKind,
-                entitySchema,
+                rows,
                 columns = mutableStateOf(initialColumns),
                 data = mutableStateOf(emptyList()),
             )
@@ -174,11 +186,11 @@ class EntityTableState(
 fun rememberEntityTableState(
     core: Core,
     schema: Schema,
-    entityKind: EntityKind,
+    rows: TableQueryRows,
 ): EntityTableState {
     val coroutineScope = rememberCoroutineScope()
 
-    val state = remember(schema, entityKind) { EntityTableState.start(schema, entityKind) }
+    val state = remember(schema, rows) { EntityTableState.start(schema, rows) }
 
     // Create the subscription on mount and whenever the query changes
     val subscription =
@@ -378,10 +390,16 @@ enum class RelationDirection {
 
 fun buildEntityTableQuery(
     schema: Schema,
-    entityKind: EntityKind,
-    entitySchema: EntitySchema,
+    rows: TableQueryRows,
     columns: List<EntityTableColumn>,
 ): Pair<TableQuery, List<TableColumnDefinition<List<SlotValue?>, *>>> {
+    val entityKind =
+        when (rows) {
+            is TableQueryRows.Entity -> rows.v1.entityKind()
+            is TableQueryRows.Kind -> rows.v1
+            is TableQueryRows.Related -> rows.otherKind
+        }
+
     var nextOutputIndexInner = 0
     val nextOutputIndex = {
         val outputIndex = nextOutputIndexInner
@@ -630,7 +648,7 @@ fun buildEntityTableQuery(
 
     val query =
         TableQuery(
-            rows = TableQueryRows.Kind(entityKind),
+            rows = rows,
             id = entityIdOutputIndex.toUShort(),
             attributes = attributes,
             outgoingRelationAttributes = outgoingRelationAttributes,

@@ -6,13 +6,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,14 +42,17 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.trillia.stellar.FakeHandler
+import net.trillia.stellar.PreviewWrapper
 import net.trillia.stellar.desktop.ContextMenuItem
 import net.trillia.stellar.isCtrlLikePressed
+import net.trillia.stellar.runIf
 import net.trillia.stellar.upOrDownTo
 import kotlin.math.roundToInt
 import androidx.compose.ui.input.key.isShiftPressed as isShiftKeyPressed
 
 @Composable
 fun <Row> Table(
+    layout: TableLayout,
     data: List<Row>,
     columns: List<TableColumnDefinition<Row, *>>,
     isRowSelected: (Row) -> Boolean,
@@ -124,7 +130,6 @@ fun <Row> Table(
     BoxWithConstraints(
         modifier =
             Modifier
-                .fillMaxSize()
                 .combinedClickable(
                     onClick = { onDeselectAllRows() },
                     interactionSource = backgroundInteractionSource,
@@ -153,62 +158,95 @@ fun <Row> Table(
         // fills the available space.
         val contentWidthDp = maxOf(totalWidthDp, maxWidth)
 
-        // Add one to the selected index for the sticky header
-        TableStripes(data, isRowSelected, listState)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .runIf(layout == TableLayout.Inline) {
+                    height(IntrinsicSize.Min)
+                }.horizontalScroll(columnState.horizontalScrollState),
+        ) {
+            Box(
+                Modifier.width(contentWidthDp),
+            ) {
+                // Add one to the selected index for the sticky header
+                TableStripes(data, isRowSelected, listState)
 
-        Box(Modifier.fillMaxSize().horizontalScroll(columnState.horizontalScrollState)) {
-            Box(Modifier.width(contentWidthDp).fillMaxHeight()) {
-                LazyColumn(state = listState) {
-                    stickyHeader {
-                        TableHeader(
-                            columnState = columnState,
-                            onColumnTap = onColumnTap,
-                        )
+                val renderRow = @Composable
+                fun (
+                    rowIndex: Int,
+                    row: Row,
+                ) {
+                    TableRow(
+                        columnState = columnState,
+                        row = row,
+                        onSelected = {
+                            tableFocusRequester.requestFocus()
+
+                            when {
+                                keyboardModifiers.isCtrlLikePressed -> {
+                                    if (isRowSelected(row)) {
+                                        onDeselectRow(row)
+                                    } else {
+                                        onSelectRow(row)
+                                    }
+
+                                    lastClickedRowIndex = rowIndex
+                                    lastAnchoredRowIndex = rowIndex
+                                }
+
+                                keyboardModifiers.isShiftPressed -> {
+                                    for (index in rowIndex upOrDownTo lastClickedRowIndex) {
+                                        onDeselectRow(data[index])
+                                    }
+                                    for (index in rowIndex upOrDownTo lastAnchoredRowIndex) {
+                                        onSelectRow(data[index])
+                                    }
+
+                                    lastClickedRowIndex = rowIndex
+                                }
+
+                                else -> {
+                                    onDeselectAllRows()
+                                    onSelectRow(row)
+
+                                    lastClickedRowIndex = rowIndex
+                                    lastAnchoredRowIndex = rowIndex
+                                }
+                            }
+                        },
+                        onRowContextMenuRequest = {
+                            onRowContextMenuRequest(row)
+                        },
+                    )
+                }
+
+                when (layout) {
+                    TableLayout.Full -> {
+                        LazyColumn(state = listState) {
+                            stickyHeader {
+                                TableHeader(
+                                    columnState = columnState,
+                                    onColumnTap = onColumnTap,
+                                )
+                            }
+
+                            itemsIndexed(data) { rowIndex, row ->
+                                renderRow(rowIndex, row)
+                            }
+                        }
                     }
 
-                    itemsIndexed(data) { rowIndex, row ->
-                        TableRow(
-                            columnState = columnState,
-                            row = row,
-                            onSelected = {
-                                tableFocusRequester.requestFocus()
+                    TableLayout.Inline -> {
+                        Column {
+                            TableHeader(
+                                columnState = columnState,
+                                onColumnTap = onColumnTap,
+                            )
 
-                                when {
-                                    keyboardModifiers.isCtrlLikePressed -> {
-                                        if (isRowSelected(row)) {
-                                            onDeselectRow(row)
-                                        } else {
-                                            onSelectRow(row)
-                                        }
-
-                                        lastClickedRowIndex = rowIndex
-                                        lastAnchoredRowIndex = rowIndex
-                                    }
-
-                                    keyboardModifiers.isShiftPressed -> {
-                                        for (index in rowIndex upOrDownTo lastClickedRowIndex) {
-                                            onDeselectRow(data[index])
-                                        }
-                                        for (index in rowIndex upOrDownTo lastAnchoredRowIndex) {
-                                            onSelectRow(data[index])
-                                        }
-
-                                        lastClickedRowIndex = rowIndex
-                                    }
-
-                                    else -> {
-                                        onDeselectAllRows()
-                                        onSelectRow(row)
-
-                                        lastClickedRowIndex = rowIndex
-                                        lastAnchoredRowIndex = rowIndex
-                                    }
-                                }
-                            },
-                            onRowContextMenuRequest = {
-                                onRowContextMenuRequest(row)
-                            },
-                        )
+                            data.forEachIndexed { rowIndex, row ->
+                                renderRow(rowIndex, row)
+                            }
+                        }
                     }
                 }
 
@@ -221,6 +259,14 @@ fun <Row> Table(
             modifier = Modifier.align(Alignment.TopEnd),
         )
     }
+}
+
+enum class TableLayout {
+    /** The table will have many items, and should fill the full size. */
+    Full,
+
+    /** The table will have few items, and should shrink to fit the rows.  */
+    Inline,
 }
 
 /**
@@ -271,27 +317,7 @@ const val TABLE_DRAG_ALPHA = 0.3f
 @Composable
 @Preview
 private fun `Preview Table Default`() {
-    val columns =
-        listOf(
-            TableColumnDefinition<Map<String, String>, String>(
-                id = "a",
-                header = "Column A",
-                initialWidth = 100.dp,
-                sort = null,
-                accessor = {
-                    it["a"].orEmpty()
-                },
-                renderer = @Composable { value -> TableCellText(value) },
-            ),
-            TableColumnDefinition<Map<String, String>, String>(
-                id = "b",
-                header = "Column B",
-                initialWidth = 100.dp,
-                sort = null,
-                accessor = { it["b"].orEmpty() },
-                renderer = @Composable { value -> TableCellText(value) },
-            ),
-        )
+    val columns = makeFakeColumns()
 
     val data =
         buildList {
@@ -304,6 +330,7 @@ private fun `Preview Table Default`() {
 
     Box(modifier = Modifier.size(300.dp, 200.dp)) {
         Table(
+            layout = TableLayout.Full,
             data,
             columns,
             { selected.contains(it) },
@@ -320,3 +347,63 @@ private fun `Preview Table Default`() {
         )
     }
 }
+
+@Composable
+@Preview
+private fun `Preview Table Inline`() {
+    val columns = makeFakeColumns()
+
+    val data =
+        buildList {
+            repeat(3) {
+                add(mapOf("a" to "aaa", "b" to "bbb"))
+            }
+        }
+
+    val selected = remember { mutableStateSetOf<Map<String, String>>() }
+
+    PreviewWrapper {
+        Column {
+            Text("Above table")
+            Table(
+                TableLayout.Inline,
+                data,
+                columns,
+                { selected.contains(it) },
+                { selected.add(it) },
+                { selected.remove(it) },
+                onDeselectAllRows = { selected.clear() },
+                onColumnTap = FakeHandler("onColumnTap"),
+                onSettingsClick = FakeHandler("onSettingsClick"),
+                onRowContextMenuRequest = {
+                    listOf(
+                        ContextMenuItem.Action("action", FakeHandler("ContextMenuItem.Action onClick")),
+                    )
+                },
+            )
+            Text("Below table")
+        }
+    }
+}
+
+private fun makeFakeColumns() =
+    listOf(
+        TableColumnDefinition<Map<String, String>, String>(
+            id = "a",
+            header = "Column A",
+            initialWidth = 100.dp,
+            sort = null,
+            accessor = {
+                it["a"].orEmpty()
+            },
+            renderer = @Composable { value -> TableCellText(value) },
+        ),
+        TableColumnDefinition<Map<String, String>, String>(
+            id = "b",
+            header = "Column B",
+            initialWidth = 100.dp,
+            sort = null,
+            accessor = { it["b"].orEmpty() },
+            renderer = @Composable { value -> TableCellText(value) },
+        ),
+    )

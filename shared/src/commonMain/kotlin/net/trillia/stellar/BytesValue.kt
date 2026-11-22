@@ -39,6 +39,8 @@ class EntityId(
     companion object {
         fun fromByteArray(bytes: ByteArray): EntityId = EntityId(bytes)
     }
+
+    fun entityKind(): EntityKind = EntityKind.fromByteArray(bytes.copyOfRange(0, 5))
 }
 
 class RelationId(
@@ -47,6 +49,8 @@ class RelationId(
     companion object {
         fun fromByteArray(bytes: ByteArray): RelationId = RelationId(bytes)
     }
+
+    fun relationKind(): RelationKind = RelationKind.fromByteArray(bytes.copyOfRange(0, 5))
 }
 
 class EntityKind(

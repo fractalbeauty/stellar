@@ -15,6 +15,7 @@ import net.trillia.stellar.RelationId
 import net.trillia.stellar.desktop.inspector.Inspector
 import uniffi.stellar_graph.SlotValue
 import uniffi.stellar_graph.TableQuery
+import uniffi.stellar_graph.TableQueryRows
 import uniffi.stellar_graph.Value
 import uniffi.stellar_sync.Schema
 
@@ -154,7 +155,7 @@ private fun PreviewTemplate(rows: EntityTableState.() -> List<List<SlotValue?>>)
     val schema = remember { makeFakeSchema() }
     val state =
         remember {
-            EntityTableState.start(schema, fakeSongKind).apply { data.value = rows() }
+            EntityTableState.start(schema, TableQueryRows.Kind(fakeSongKind)).apply { data.value = rows() }
         }
     val idOutputIndex = checkNotNull(state.query.id).toInt()
     val selected =

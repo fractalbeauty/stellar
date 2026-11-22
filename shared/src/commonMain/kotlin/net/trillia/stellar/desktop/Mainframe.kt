@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -119,6 +120,20 @@ fun Mainframe(
                                         core = core,
                                         schemaManager = schemaManager,
                                         key.entityKind,
+                                        onNavigate = handleNavigate,
+                                    )
+                                }
+                            }
+                        }
+
+                        is EntityRoute -> {
+                            NavEntry(key) {
+                                RouteWrapper {
+                                    EntityPage(
+                                        core = core,
+                                        schemaManager = schemaManager,
+                                        key.entityId,
+                                        onNavigate = handleNavigate,
                                     )
                                 }
                             }
@@ -169,7 +184,7 @@ fun Mainframe(
 // each one
 @Composable
 fun RouteWrapper(content: @Composable () -> Unit) {
-    Box(Modifier.background(AppColors.Background)) {
+    Box(Modifier.fillMaxSize().background(AppColors.Background)) {
         content()
     }
 }
