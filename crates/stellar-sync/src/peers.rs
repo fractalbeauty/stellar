@@ -23,7 +23,7 @@ use crate::{
 use anyhow::Context;
 use async_trait::async_trait;
 use automerge::AutoCommit;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use iroh::{Endpoint, EndpointId, SecretKey, endpoint::Connection};
 use std::{
     collections::{HashMap, HashSet},
@@ -198,6 +198,7 @@ impl Peers {
 
         loop {
             tokio::select! {
+                // TODO: check if endpoint is allowed to connect, or prompt user to add device
                 Some(incoming) = endpoint.accept() => {
                     tokio::task::spawn({
                         let connection_tx = connection_tx.clone();
@@ -416,8 +417,14 @@ impl Peer {
         tracing::debug!("Peer starting");
 
         // Start handshake if we're the outgoing side
+        let mut handshake_result = None;
         if side == PeerSide::Outgoing {
-            PeerHandshakeClientTask::spawn(library_id.clone(), schema.clone(), connection.clone());
+            let client = PeerHandshakeClientTask::spawn(
+                library_id.clone(),
+                schema.clone(),
+                connection.clone(),
+            );
+            handshake_result = Some(client.result().boxed());
         }
 
         // Loop until handshake finishes
@@ -431,6 +438,16 @@ impl Peer {
                 _ = connection.closed() => {
                     tracing::debug!("Connection closed");
                     break;
+                }
+
+                result = async { handshake_result.as_mut().unwrap().await }, if handshake_result.is_some() => {
+                    handshake_result = None;
+                    if result.is_ok_and(|result| result) {
+                        tracing::debug!("Handshake succeeded, will connect");
+                        break;
+                    } else {
+                        tracing::debug!("Handshake failed, will not connect")
+                    }
                 }
 
                 Some(message) = message_rx.recv() => {
@@ -455,12 +472,13 @@ impl Peer {
                                 StreamHeader::Handshake => {
                                     let tx = MessageSink::<HandshakeServerMessage>::new(tx);
                                     let rx = MessageStream::<HandshakeClientMessage>::new(rx);
-                                    PeerHandshakeServerTask::spawn(
+                                    let server = PeerHandshakeServerTask::spawn(
                                         library_id.clone(),
                                         schema.clone(),
                                         tx,
                                         rx,
                                     );
+                                    handshake_result = Some(server.result().boxed());
                                 }
                                 _ => {
                                     tracing::error!("Received invalid stream during handshake: {stream_header:?}");

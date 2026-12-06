@@ -139,6 +139,8 @@ impl Player {
 
         let path = match source {
             ChooseAudioResourceOutput::Local { path } => path,
+
+            // TODO: first check if device is connected and handshaked
             ChooseAudioResourceOutput::Remote {
                 device,
                 audio_resource,

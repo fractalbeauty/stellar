@@ -1,7 +1,7 @@
 use anyhow::Context;
 use automerge::{AutoCommit, ROOT};
 use automorph::Automorph;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, channel::oneshot};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,7 +14,9 @@ use crate::{
 use std::sync::Arc;
 
 /// Handle for a peer handshake client task
-pub struct PeerHandshakeClientTask {}
+pub struct PeerHandshakeClientTask {
+    result_rx: oneshot::Receiver<bool>,
+}
 
 impl PeerHandshakeClientTask {
     pub fn spawn(
@@ -22,28 +24,42 @@ impl PeerHandshakeClientTask {
         schema: Arc<dyn PeersSchemaPort>,
         connection: Arc<dyn PeerConnection>,
     ) -> Self {
+        let (result_tx, result_rx) = oneshot::channel();
+
         tokio::spawn({
             async move {
+                tracing::debug!("Peer handshake client task starting");
+
                 let result = Self::run(library_id, schema, connection).await;
 
-                if let Err(error) = result {
-                    tracing::error!("Peer handshake client task errored: {error}");
-                } else {
-                    tracing::debug!("Peer handshake client task finished");
+                match result {
+                    Ok(result) => {
+                        tracing::debug!("Peer handshake client task finished, result={result}");
+                        let _ = result_tx.send(result);
+                    }
+                    Err(error) => {
+                        tracing::error!("Peer handshake client task errored: {error}");
+                    }
                 }
             }
         });
 
-        Self {}
+        Self { result_rx }
     }
 
+    /// Waits for the handshake to finish and returns whether the handshake succeeded (the library IDs are the same).
+    pub async fn result(self) -> Result<bool, anyhow::Error> {
+        self.result_rx
+            .await
+            .context("Peer handshake client task did not receive result")
+    }
+
+    /// Returns whether the handshake succeeded (the library IDs are the same)
     async fn run(
         library_id: Arc<dyn PeersLibraryIdPort>,
         schema: Arc<dyn PeersSchemaPort>,
         connection: Arc<dyn PeerConnection>,
-    ) -> Result<(), anyhow::Error> {
-        tracing::debug!("PeerHandshakeClient starting");
-
+    ) -> Result<bool, anyhow::Error> {
         let (mut tx, mut rx) =
             open_message_stream::<HandshakeClientMessage, HandshakeServerMessage>(
                 connection.as_ref(),
@@ -69,9 +85,11 @@ impl PeerHandshakeClientTask {
             schema: server_schema,
         } = server_message;
 
-        let client_schema = if server_library_id != client_library_id
-            && let Some(server_schema) = server_schema
-        {
+        let client_schema = if server_library_id != client_library_id {
+            let Some(server_schema) = server_schema else {
+                anyhow::bail!("Expected server to send schema");
+            };
+
             // Decode schema
             let doc = AutoCommit::load(&server_schema).context("Failed to load schema")?;
             let server_schema =
@@ -88,20 +106,21 @@ impl PeerHandshakeClientTask {
         } else {
             None
         };
+        let success = client_schema.is_none();
 
         tx.send(HandshakeClientMessage::Followup {
             schema: client_schema,
         })
         .await?;
 
-        tracing::debug!("PeerHandshakeClient finished");
-
-        Ok(())
+        Ok(success)
     }
 }
 
 /// Handle for a peer handshake server task
-pub struct PeerHandshakeServerTask {}
+pub struct PeerHandshakeServerTask {
+    result_rx: oneshot::Receiver<bool>,
+}
 
 impl PeerHandshakeServerTask {
     pub fn spawn(
@@ -110,29 +129,43 @@ impl PeerHandshakeServerTask {
         tx: MessageSink<HandshakeServerMessage>,
         rx: MessageStream<HandshakeClientMessage>,
     ) -> Self {
+        let (result_tx, result_rx) = oneshot::channel();
+
         tokio::spawn({
             async move {
+                tracing::debug!("Peer handshake server task starting");
+
                 let result = Self::run(library_id, schema, tx, rx).await;
 
-                if let Err(error) = result {
-                    tracing::error!("Peer handshake server task errored: {error}");
-                } else {
-                    tracing::debug!("Peer handshake server task finished");
+                match result {
+                    Ok(result) => {
+                        tracing::debug!("Peer handshake server task finished, result={result}");
+                        let _ = result_tx.send(result);
+                    }
+                    Err(error) => {
+                        tracing::error!("Peer handshake server task errored: {error}");
+                    }
                 }
             }
         });
 
-        Self {}
+        Self { result_rx }
     }
 
+    /// Waits for the handshake to finish and returns whether the handshake succeeded (the library IDs are the same).
+    pub async fn result(self) -> Result<bool, anyhow::Error> {
+        self.result_rx
+            .await
+            .context("Peer handshake server task did not receive result")
+    }
+
+    /// Returns whether the handshake succeeded (the library IDs are the same)
     async fn run(
         library_id: Arc<dyn PeersLibraryIdPort>,
         schema: Arc<dyn PeersSchemaPort>,
         mut tx: MessageSink<HandshakeServerMessage>,
         mut rx: MessageStream<HandshakeClientMessage>,
-    ) -> Result<(), anyhow::Error> {
-        tracing::debug!("PeerHandshakeServer starting");
-
+    ) -> Result<bool, anyhow::Error> {
         let client_message = rx
             .next()
             .await
@@ -167,9 +200,11 @@ impl PeerHandshakeServerTask {
             HandshakeClientMessage::Followup { schema } => schema,
         };
 
-        if client_library_id != server_library_id
-            && let Some(client_schema) = client_schema
-        {
+        if client_library_id != server_library_id {
+            let Some(client_schema) = client_schema else {
+                anyhow::bail!("Expected client to send schema");
+            };
+
             // Decode schema
             let doc = AutoCommit::load(&client_schema).context("Failed to load schema")?;
             let server_schema =
@@ -179,11 +214,11 @@ impl PeerHandshakeServerTask {
             library_id
                 .notify_new_library(client_library_id, server_schema)
                 .await;
+
+            Ok(false)
+        } else {
+            Ok(true)
         }
-
-        tracing::debug!("PeerHandshakeServer finished");
-
-        Ok(())
     }
 }
 
