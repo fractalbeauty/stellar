@@ -1,12 +1,16 @@
 use clap::{Args, Parser};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use stellar::{
     core::{
         ConvertNotification, ConvertNotificationHandler, Core, CoreAttribute, CoreEntity,
         CoreRelation, DevicesChangeHandler, SchemaChangeHandler,
     },
     graph::entity::{AttributeKind, EntityId, Value},
-    sync::{devices::DevicesState, schema::Schema},
+    sync::{EndpointId, devices::DevicesState, schema::Schema},
 };
 
 /// Stellar TUI
@@ -27,6 +31,10 @@ struct Cli {
     /// Play the audio related to an entity.
     #[arg(long, value_name = "ENTITY")]
     play: Option<EntityId>,
+
+    /// Try to convert to this remote endpoint's library after connecting.
+    #[arg(long, value_name = "ENDPOINT")]
+    convert_library_to: Option<EndpointId>,
 }
 
 #[derive(Args)]
@@ -56,14 +64,21 @@ async fn main() {
         "default".to_string()
     };
 
+    let convert_notification_handler = Arc::new(TuiConvertNotificationHandler {
+        convert_library_to: cli.convert_library_to,
+        core: Mutex::new(None),
+    });
+
     let core = Core::spawn(
         profile,
         Arc::new(TuiDevicesChangeHandler),
         Arc::new(TuiSchemaChangeHandler),
-        Arc::new(TuiConvertNotificationHandler),
+        convert_notification_handler.clone(),
     )
     .await
     .expect("Should spawn core");
+
+    convert_notification_handler.set_core(core.clone());
 
     if cli.print_entities {
         let entities = core.get_entities().expect("Should get entities");
@@ -117,6 +132,10 @@ async fn main() {
 
     if let Some(entity) = cli.play {
         core.play(entity).expect("Should start playback");
+    }
+
+    if let Some(convert_library_to_endpoint) = cli.convert_library_to {
+        //TODO
     }
 
     loop {
@@ -173,11 +192,41 @@ impl SchemaChangeHandler for TuiSchemaChangeHandler {
     }
 }
 
-struct TuiConvertNotificationHandler;
+struct TuiConvertNotificationHandler {
+    convert_library_to: Option<EndpointId>,
+    core: Mutex<Option<Arc<Core>>>,
+}
+impl TuiConvertNotificationHandler {
+    fn set_core(&self, core: Arc<Core>) {
+        *(self.core.lock().unwrap()) = Some(core);
+    }
+}
 impl ConvertNotificationHandler for TuiConvertNotificationHandler {
     fn on_convert_notification(&self, notification: ConvertNotification) {
         tracing::debug!(
-            "TuiConvertNotificationHandler on_convert_notification, notification: {notification:?}"
+            "TuiConvertNotificationHandler on_convert_notification, endpoint_id={} library_id={}",
+            notification.endpoint_id,
+            notification.library_id,
         );
+
+        if let Some(convert_library_to) = self.convert_library_to
+            && convert_library_to == notification.endpoint_id
+        {
+            tracing::debug!("Attempting to convert library");
+
+            let core = self.core.lock().unwrap().clone().unwrap();
+
+            tokio::task::spawn(async move {
+                let result = core.convert_library(notification).await;
+                match result {
+                    Ok(()) => {
+                        tracing::debug!("Converted library!")
+                    }
+                    Err(error) => {
+                        tracing::error!("Failed to convert library: {error}")
+                    }
+                }
+            });
+        }
     }
 }
