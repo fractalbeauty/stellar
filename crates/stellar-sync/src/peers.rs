@@ -810,7 +810,13 @@ impl PeersSchemaPort for PeersSchemaAdapter {
 pub trait PeersLibraryIdPort: Send + Sync {
     async fn library_id(&self) -> Uuid;
 
-    async fn notify_new_library(&self, endpoint_id: EndpointId, library_id: Uuid, schema: Schema);
+    async fn notify_new_library(
+        &self,
+        endpoint_id: EndpointId,
+        library_id: Uuid,
+        schema: Schema,
+        doc_bytes: Vec<u8>,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

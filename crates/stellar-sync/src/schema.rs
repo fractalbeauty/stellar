@@ -139,6 +139,26 @@ impl SchemaStoreTask {
 
         Ok(())
     }
+
+    pub async fn replace_doc_for_convert(&self, doc_bytes: Vec<u8>) -> Result<(), anyhow::Error> {
+        let (result_tx, result_rx) = oneshot::channel();
+
+        self.message_tx
+            .send(SchemaStoreMessage::ReplaceDocForConvert {
+                doc_bytes,
+                result_tx,
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("Failed to send SchemaStoreMessage::ReplaceDocForConvert")
+            })?;
+
+        result_rx
+            .await
+            .context("Failed to get SchemaStoreMessage::ReplaceDocForConvert result")?
+            .context("SchemaStoreMessage::ReplaceDocForConvert failed")?;
+
+        Ok(())
+    }
 }
 
 fn wrap_modify_closure<F, R>(
@@ -213,7 +233,7 @@ impl SchemaStore {
                 result = message_rx.recv() => {
                     match result {
                         Some(message) => {
-                            if let Err(e) = self.handle_message(&schema_tx, &mut doc, &mut batch, message).await {
+                            if let Err(e) = self.handle_message(author, &schema_tx, &mut doc, &mut batch, message).await {
                                 tracing::error!("SchemaStore failed to handle message: {e:#}");
                             }
                         },
@@ -242,6 +262,7 @@ impl SchemaStore {
 
     async fn handle_message(
         &mut self,
+        author: AuthorId,
         schema_tx: &watch::Sender<Option<Schema>>,
         doc: &mut AutoCommit,
         batch: &mut Pin<&mut Option<SchemaEditBatch>>,
@@ -325,6 +346,38 @@ impl SchemaStore {
                 let _ = result_tx.send(Ok(()));
                 Ok(())
             }
+            SchemaStoreMessage::ReplaceDocForConvert {
+                doc_bytes: incoming_doc_bytes,
+                result_tx,
+            } => {
+                let incoming_doc = AutoCommit::load(&incoming_doc_bytes)
+                    .context("Failed to load schema from bytes")?
+                    .with_actor(author.as_slice().into());
+
+                // TODO: check if this races with Modify in a bad way
+                *doc = incoming_doc;
+
+                let schema = match Schema::load(doc, &ROOT, "schema")
+                    .context("Failed to load schema from doc")
+                {
+                    Ok(schema) => schema,
+                    Err(e) => {
+                        let _ = result_tx.send(Err(anyhow::anyhow!(
+                            "Failed to load doc after replace: {e:?}"
+                        )));
+                        return Err(e);
+                    }
+                };
+
+                schema_tx.send_replace(Some(schema));
+
+                self.save_doc(doc).await?;
+
+                // TODO: sync?
+
+                let _ = result_tx.send(Ok(()));
+                Ok(())
+            }
         }
     }
 
@@ -379,6 +432,10 @@ enum SchemaStoreMessage {
     },
     MergeDocForSync {
         doc: Box<AutoCommit>,
+        result_tx: oneshot::Sender<Result<(), anyhow::Error>>,
+    },
+    ReplaceDocForConvert {
+        doc_bytes: Vec<u8>,
         result_tx: oneshot::Sender<Result<(), anyhow::Error>>,
     },
 }

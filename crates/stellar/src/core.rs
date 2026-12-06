@@ -61,6 +61,7 @@ impl Core {
         profile: String,
         devices_change_handler: Arc<dyn DevicesChangeHandler>,
         schema_change_handler: Arc<dyn SchemaChangeHandler>,
+        convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
     ) -> Result<Arc<Self>, CoreError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -77,6 +78,7 @@ impl Core {
                         core_tx,
                         devices_change_handler,
                         schema_change_handler,
+                        convert_notification_handler,
                     )
                 }));
 
@@ -662,6 +664,33 @@ impl Core {
 
         Ok(CoreTableQuerySubscription { inner })
     }
+
+    /// Convert the local library to match a remote library.
+    ///
+    /// This will
+    /// 1. Replace the local schema with the remote schema
+    /// 2. Replace the local library ID with the remote library ID
+    /// 3. Disconnect from all peers to resolve mismatched libraries and detect newly mismatched libraries
+    ///
+    /// The caller should
+    /// 1. Call TODO to convert local entities, relations, and attributes to the remote kinds
+    /// 2. Afterwards, modify the updated local schema to merge in additions from the original local schema
+    pub async fn convert_library(
+        &self,
+        convert_notification: ConvertNotification,
+    ) -> Result<(), CoreError> {
+        self.schema
+            .replace_doc_for_convert(convert_notification.doc_bytes)
+            .await?;
+
+        // TODO
+        // self.library_id.replace_library_id(new_library_id).await?;
+
+        // TODO
+        // self.peers.reconnect_all().await?;
+
+        Ok(())
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -715,12 +744,27 @@ pub trait SchemaChangeHandler: Send + Sync {
     fn on_change(&self, schema: Schema);
 }
 
+/// Foreign trait for receiving convert notification events.
+#[uniffi::export(with_foreign)]
+pub trait ConvertNotificationHandler: Send + Sync {
+    fn on_convert_notification(&self, notification: ConvertNotification);
+}
+
+#[derive(Debug, uniffi::Record)]
+pub struct ConvertNotification {
+    pub endpoint_id: EndpointId,
+    pub library_id: Uuid,
+    pub schema: Schema,
+    pub doc_bytes: Vec<u8>,
+}
+
 fn run_core_thread(
     profile: String,
     log_guard: Option<LogGuard>,
     core_tx: oneshot::Sender<Core>,
     devices_change_handler: Arc<dyn DevicesChangeHandler>,
     schema_change_handler: Arc<dyn SchemaChangeHandler>,
+    convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
 ) -> Result<(), anyhow::Error> {
     debug!(
         "Core thread started (debug_assertions={})",
@@ -789,7 +833,10 @@ fn run_core_thread(
             new_library_id
         };
 
-        let peers_library_id = Arc::new(CorePeersLibraryIdAdapter { library_id });
+        let peers_library_id = Arc::new(CorePeersLibraryIdAdapter {
+            library_id,
+            convert_notification_handler,
+        });
 
         let database = Database::open(&data_dir).context("Failed to open database")?;
 
@@ -935,6 +982,7 @@ impl PlayerPeersPort for CorePlayerPeersAdapter {
 
 struct CorePeersLibraryIdAdapter {
     library_id: Uuid,
+    convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
 }
 
 #[async_trait::async_trait]
@@ -943,11 +991,20 @@ impl PeersLibraryIdPort for CorePeersLibraryIdAdapter {
         self.library_id
     }
 
-    async fn notify_new_library(&self, endpoint_id: EndpointId, library_id: Uuid, schema: Schema) {
-        println!(
-            "new library on {endpoint_id}: {library_id}, local is {}",
-            self.library_id
-        );
+    async fn notify_new_library(
+        &self,
+        endpoint_id: EndpointId,
+        library_id: Uuid,
+        schema: Schema,
+        doc_bytes: Vec<u8>,
+    ) {
+        self.convert_notification_handler
+            .on_convert_notification(ConvertNotification {
+                endpoint_id,
+                library_id,
+                schema,
+                doc_bytes,
+            });
     }
 }
 

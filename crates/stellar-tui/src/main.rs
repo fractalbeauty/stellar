@@ -2,7 +2,8 @@ use clap::{Args, Parser};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use stellar::{
     core::{
-        Core, CoreAttribute, CoreEntity, CoreRelation, DevicesChangeHandler, SchemaChangeHandler,
+        ConvertNotification, ConvertNotificationHandler, Core, CoreAttribute, CoreEntity,
+        CoreRelation, DevicesChangeHandler, SchemaChangeHandler,
     },
     graph::entity::{AttributeKind, EntityId, Value},
     sync::{devices::DevicesState, schema::Schema},
@@ -59,6 +60,7 @@ async fn main() {
         profile,
         Arc::new(TuiDevicesChangeHandler),
         Arc::new(TuiSchemaChangeHandler),
+        Arc::new(TuiConvertNotificationHandler),
     )
     .await
     .expect("Should spawn core");
@@ -168,5 +170,14 @@ struct TuiSchemaChangeHandler;
 impl SchemaChangeHandler for TuiSchemaChangeHandler {
     fn on_change(&self, schema: Schema) {
         tracing::debug!("TuiSchemaChangeHandler on_change, schema: {schema:?}");
+    }
+}
+
+struct TuiConvertNotificationHandler;
+impl ConvertNotificationHandler for TuiConvertNotificationHandler {
+    fn on_convert_notification(&self, notification: ConvertNotification) {
+        tracing::debug!(
+            "TuiConvertNotificationHandler on_convert_notification, notification: {notification:?}"
+        );
     }
 }

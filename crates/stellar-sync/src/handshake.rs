@@ -89,18 +89,24 @@ impl PeerHandshakeClientTask {
         } = server_message;
 
         let client_schema = if server_library_id != client_library_id {
-            let Some(server_schema) = server_schema else {
+            let Some(server_schema_bytes) = server_schema else {
                 anyhow::bail!("Expected server to send schema");
             };
 
             // Decode schema
-            let doc = AutoCommit::load(&server_schema).context("Failed to load schema")?;
+            let doc = AutoCommit::load(&server_schema_bytes)
+                .context("Failed to load schema from bytes")?;
             let server_schema =
                 Schema::load(&doc, &ROOT, "schema").context("Failed to load schema from doc")?;
 
             // Notify core
             library_id
-                .notify_new_library(server_endpoint_id, server_library_id, server_schema)
+                .notify_new_library(
+                    server_endpoint_id,
+                    server_library_id,
+                    server_schema,
+                    server_schema_bytes,
+                )
                 .await;
 
             // Also send the client's schema if the library IDs are not the same
@@ -206,18 +212,24 @@ impl PeerHandshakeServerTask {
         };
 
         if client_library_id != server_library_id {
-            let Some(client_schema) = client_schema else {
+            let Some(client_schema_bytes) = client_schema else {
                 anyhow::bail!("Expected client to send schema");
             };
 
             // Decode schema
-            let doc = AutoCommit::load(&client_schema).context("Failed to load schema")?;
-            let server_schema =
+            let doc = AutoCommit::load(&client_schema_bytes)
+                .context("Failed to load schema from bytes")?;
+            let client_schema =
                 Schema::load(&doc, &ROOT, "schema").context("Failed to load schema from doc")?;
 
             // Notify core
             library_id
-                .notify_new_library(client_endpoint_id, client_library_id, server_schema)
+                .notify_new_library(
+                    client_endpoint_id,
+                    client_library_id,
+                    client_schema,
+                    client_schema_bytes,
+                )
                 .await;
 
             Ok(false)
