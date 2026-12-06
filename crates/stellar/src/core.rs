@@ -687,8 +687,7 @@ impl Core {
 
         self.library_id_store.set(convert_notification.library_id)?;
 
-        // TODO
-        // self.peers.reconnect_all().await?;
+        self.peers.reconnect_all_for_convert().await?;
 
         Ok(())
     }

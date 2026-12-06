@@ -29,6 +29,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use stellar_graph::{
     database::Database,
@@ -135,6 +136,18 @@ impl PeersTask {
             .await
             .context("Failed to get PeersMessage::DownloadAudioResource result")?
     }
+
+    pub async fn reconnect_all_for_convert(&self) -> Result<(), anyhow::Error> {
+        let (result_tx, result_rx) = oneshot::channel();
+
+        self.peers_message_tx
+            .send(PeersMessage::ReconnectAllForConvert { result_tx })
+            .map_err(|_| anyhow::anyhow!("Failed to send PeersMessage::ReconnectAllForConvert"))?;
+
+        result_rx
+            .await
+            .context("Failed to get PeersMessage::ReconnectAllForConvert result")?
+    }
 }
 
 /// Messages sent from a `PeersTask` handle to the `Peers` task.
@@ -146,6 +159,9 @@ enum PeersMessage {
         relation: RelationKind,
         relation_direction: RelationDirection,
         result_tx: oneshot::Sender<Result<PathBuf, anyhow::Error>>,
+    },
+    ReconnectAllForConvert {
+        result_tx: oneshot::Sender<Result<(), anyhow::Error>>,
     },
 }
 
@@ -292,6 +308,48 @@ impl Peers {
                                     let _ = result_tx.send(Err(anyhow::anyhow!("No connected peer for endpoint {endpoint_id}")));
                                 }
                             }
+                        }
+                        PeersMessage::ReconnectAllForConvert { result_tx } => {
+                            for (remote_id, peer_task) in &self.peer_tasks {
+                                tracing::debug!("Disconnecting from {remote_id} for library conversion");
+                                peer_task.cancel();
+                            }
+
+                            // TODO: wait for shutdown properly?
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+
+                            // TODO: un-copy-paste this from devices_rx.changed()
+                            let devices = devices_rx.borrow().clone();
+                            for device in &devices {
+                                let remote_id = device.endpoint_id;
+
+                                // Don't attempt to connect to ourselves
+                                if remote_id == endpoint.id() {
+                                    continue;
+                                }
+
+                                tracing::debug!("Reconnecting to {remote_id} for library conversion");
+
+                                tokio::task::spawn({
+                                    let endpoint = endpoint.clone();
+                                    let connection_tx = connection_tx.clone();
+                                    async move {
+                                        let connection = match endpoint.connect(remote_id, ALPN).await {
+                                            Ok(connection) => connection,
+                                            Err(error) => {
+                                                tracing::error!("Failed to connect to peer {}: {error}", remote_id);
+                                                return;
+                                            }
+                                        };
+
+                                        tracing::debug!("Opened connection to endpoint {}", remote_id);
+
+                                        let _ = connection_tx.send((PeerSide::Outgoing, connection));
+                                    }
+                                });
+                            }
+
+                            let _ = result_tx.send(Ok(()));
                         }
                     }
                 }
