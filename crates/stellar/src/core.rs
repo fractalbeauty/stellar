@@ -3,6 +3,7 @@ use anyhow::Context;
 use directories_next::ProjectDirs;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::unimplemented;
@@ -38,6 +39,7 @@ pub struct Core {
     runtime_handle: tokio::runtime::Handle,
 
     cancellation_token: CancellationToken,
+    library_id_store: Arc<LibraryIdStore>,
     database: Database,
     schema: SchemaStoreTask,
     peers: PeersTask,
@@ -683,8 +685,7 @@ impl Core {
             .replace_doc_for_convert(convert_notification.doc_bytes)
             .await?;
 
-        // TODO
-        // self.library_id.replace_library_id(new_library_id).await?;
+        self.library_id_store.set(convert_notification.library_id)?;
 
         // TODO
         // self.peers.reconnect_all().await?;
@@ -816,25 +817,10 @@ fn run_core_thread(
         let endpoint_id = EndpointId::from(public_key);
         let author = AuthorId::from_slice(public_key.as_bytes());
 
-        let library_id_path = data_dir.join("library_id");
-        let library_id = if library_id_path.exists() {
-            let library_id_bytes =
-                std::fs::read(&library_id_path).context("Failed to read library_id file")?;
-            Uuid::from_bytes(
-                library_id_bytes
-                    .as_slice()
-                    .try_into()
-                    .context("Failed to parse library_id file")?,
-            )
-        } else {
-            let new_library_id = Uuid::new_v4();
-            std::fs::write(&library_id_path, new_library_id.into_bytes())
-                .context("Failed to write library_id file")?;
-            new_library_id
-        };
+        let library_id_store = LibraryIdStore::load(&data_dir)?;
 
         let peers_library_id = Arc::new(CorePeersLibraryIdAdapter {
-            library_id,
+            library_id_store: library_id_store.clone(),
             convert_notification_handler,
         });
 
@@ -928,6 +914,7 @@ fn run_core_thread(
         let core = Core {
             runtime_handle: tokio::runtime::Handle::current(),
             cancellation_token: cancellation_token.clone(),
+            library_id_store,
             database,
             schema,
             peers,
@@ -947,6 +934,78 @@ fn run_core_thread(
 
         Ok::<(), anyhow::Error>(())
     })
+}
+
+struct LibraryIdStore {
+    library_id: std::sync::Mutex<Uuid>,
+    library_id_path: PathBuf,
+}
+
+impl LibraryIdStore {
+    fn load(data_dir: &Path) -> Result<Arc<Self>, anyhow::Error> {
+        let library_id_path = data_dir.join("library_id");
+        let library_id = if library_id_path.exists() {
+            let library_id_bytes =
+                std::fs::read(&library_id_path).context("Failed to read library_id file")?;
+            Uuid::from_bytes(
+                library_id_bytes
+                    .as_slice()
+                    .try_into()
+                    .context("Failed to parse library_id file")?,
+            )
+        } else {
+            let new_library_id = Uuid::new_v4();
+            std::fs::write(&library_id_path, new_library_id.into_bytes())
+                .context("Failed to write library_id file")?;
+            new_library_id
+        };
+
+        Ok(Arc::new(Self {
+            library_id: std::sync::Mutex::new(library_id),
+            library_id_path,
+        }))
+    }
+
+    fn get(&self) -> Uuid {
+        let library_id = self.library_id.lock().unwrap();
+        *library_id
+    }
+
+    fn set(&self, new_library_id: Uuid) -> Result<(), anyhow::Error> {
+        std::fs::write(&self.library_id_path, new_library_id.into_bytes())
+            .context("Failed to write library_id file")?;
+        let mut library_id = self.library_id.lock().unwrap();
+        *library_id = new_library_id;
+        Ok(())
+    }
+}
+
+struct CorePeersLibraryIdAdapter {
+    library_id_store: Arc<LibraryIdStore>,
+    convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
+}
+
+#[async_trait::async_trait]
+impl PeersLibraryIdPort for CorePeersLibraryIdAdapter {
+    async fn library_id(&self) -> Uuid {
+        self.library_id_store.get()
+    }
+
+    async fn notify_new_library(
+        &self,
+        endpoint_id: EndpointId,
+        library_id: Uuid,
+        schema: Schema,
+        doc_bytes: Vec<u8>,
+    ) {
+        self.convert_notification_handler
+            .on_convert_notification(ConvertNotification {
+                endpoint_id,
+                library_id,
+                schema,
+                doc_bytes,
+            });
+    }
 }
 
 /// Downloads audio through [`PeersTask`].
@@ -977,34 +1036,6 @@ impl PlayerPeersPort for CorePlayerPeersAdapter {
                 relation_direction,
             )
             .await
-    }
-}
-
-struct CorePeersLibraryIdAdapter {
-    library_id: Uuid,
-    convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
-}
-
-#[async_trait::async_trait]
-impl PeersLibraryIdPort for CorePeersLibraryIdAdapter {
-    async fn library_id(&self) -> Uuid {
-        self.library_id
-    }
-
-    async fn notify_new_library(
-        &self,
-        endpoint_id: EndpointId,
-        library_id: Uuid,
-        schema: Schema,
-        doc_bytes: Vec<u8>,
-    ) {
-        self.convert_notification_handler
-            .on_convert_notification(ConvertNotification {
-                endpoint_id,
-                library_id,
-                schema,
-                doc_bytes,
-            });
     }
 }
 
