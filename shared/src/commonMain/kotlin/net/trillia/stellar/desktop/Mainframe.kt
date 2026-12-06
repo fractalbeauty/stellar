@@ -1,8 +1,5 @@
 package net.trillia.stellar.desktop
 
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -16,12 +13,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -36,7 +37,9 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
+import kotlinx.coroutines.launch
 import net.trillia.stellar.AppColors
+import net.trillia.stellar.ConvertNotificationManager
 import net.trillia.stellar.DevicesManager
 import net.trillia.stellar.InspectPane
 import net.trillia.stellar.SchemaManager
@@ -51,6 +54,7 @@ fun Mainframe(
     core: Core,
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
+    convertNotificationManager: ConvertNotificationManager,
 ) {
     val backStack = remember { mutableStateListOf<Route>(SessionsRoute) }
     val forwardStack = remember { mutableStateListOf<Route>() }
@@ -88,7 +92,41 @@ fun Mainframe(
 
     val currentRoute = backStack.lastOrNull() ?: EmptyRoute
 
-    return Column(
+    val coroutineScope = rememberCoroutineScope()
+
+    val lastConvertNotification by convertNotificationManager.lastConvertNotificationState.collectAsState()
+    var convertDialogVisible by
+        remember(lastConvertNotification) {
+            mutableStateOf(lastConvertNotification != null)
+        }
+    val hideConvertDialog = { convertDialogVisible = false }
+
+    val convertNotification = lastConvertNotification
+    if (convertDialogVisible && convertNotification != null) {
+        AlertDialog(
+            title = @Composable {
+                Text("Convert library?")
+            },
+            confirmButton = @Composable {
+                Button("Convert", onClick = {
+                    coroutineScope.launch {
+                        core.convertLibrary(convertNotification)
+                        hideConvertDialog()
+                        convertNotificationManager.clearLastConvertNotification()
+                    }
+                })
+            },
+            dismissButton = @Composable {
+                Button("Dismiss", onClick = hideConvertDialog)
+            },
+            text = @Composable {
+                Text("Connected to ${convertNotification.endpointId.toHexString().slice(0..6)}")
+            },
+            onDismissRequest = hideConvertDialog,
+        )
+    }
+
+    Column(
         Modifier.pointerInput(Unit) {
             awaitEachGesture {
                 while (true) {

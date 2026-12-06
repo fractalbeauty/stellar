@@ -15,6 +15,7 @@ class StellarApplication : Application() {
 
     var devicesManager = DevicesManager()
     var schemaManager = SchemaManager()
+    val convertNotificationManager = ConvertNotificationManager()
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -28,7 +29,13 @@ class StellarApplication : Application() {
 
         @OptIn(DelicateCoroutinesApi::class)
         GlobalScope.launch {
-            core = Core.spawn(profile = "default", devicesChangeHandler = devicesManager, schemaChangeHandler = schemaManager)
+            core =
+                Core.spawn(
+                    profile = "default",
+                    devicesChangeHandler = devicesManager,
+                    schemaChangeHandler = schemaManager,
+                    convertNotificationHandler = convertNotificationManager,
+                )
             coreReady.value = true
         }
     }

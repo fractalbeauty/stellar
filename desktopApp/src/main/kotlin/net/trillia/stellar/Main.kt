@@ -17,12 +17,18 @@ fun main(args: Array<String>) =
 
         val devicesManager = DevicesManager()
         val schemaManager = SchemaManager()
+        val convertNotificationManager = ConvertNotificationManager()
 
         val profile = resolveProfile(args)
 
         val core =
             try {
-                Core.spawn(profile = profile, devicesChangeHandler = devicesManager, schemaChangeHandler = schemaManager)
+                Core.spawn(
+                    profile = profile,
+                    devicesChangeHandler = devicesManager,
+                    schemaChangeHandler = schemaManager,
+                    convertNotificationHandler = convertNotificationManager,
+                )
             } catch (e: CoreException) {
                 logCoreError(e, "Failed to spawn core")
                 return@runBlocking
@@ -42,7 +48,7 @@ fun main(args: Array<String>) =
                 if (isMobile) {
                     MobileApp(core, devicesManager, schemaManager)
                 } else {
-                    DesktopApp(core, devicesManager, schemaManager)
+                    DesktopApp(core, devicesManager, schemaManager, convertNotificationManager)
                 }
             }
         }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.safeContentPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import net.trillia.stellar.AppColors
+import net.trillia.stellar.ConvertNotificationManager
 import net.trillia.stellar.DevicesManager
 import net.trillia.stellar.SchemaManager
 import uniffi.stellar.Core
@@ -16,6 +17,7 @@ fun DesktopApp(
     core: Core,
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
+    convertNotificationManager: ConvertNotificationManager,
 ) {
     DesktopTheme {
         Column(
@@ -25,7 +27,7 @@ fun DesktopApp(
                     .safeContentPadding()
                     .fillMaxSize(),
         ) {
-            Mainframe(core, devicesManager, schemaManager)
+            Mainframe(core, devicesManager, schemaManager, convertNotificationManager)
         }
     }
 }
