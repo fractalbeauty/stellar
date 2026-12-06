@@ -1,6 +1,7 @@
 pub mod connection;
 pub mod devices;
 pub mod graph;
+pub mod handshake;
 pub mod peers;
 pub mod protocol;
 pub mod resources;

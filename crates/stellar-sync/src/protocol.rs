@@ -1,8 +1,9 @@
 use crate::connection::Message;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum StreamHeader {
+    Handshake,
     Sync,
     Difference,
     SchemaSync,

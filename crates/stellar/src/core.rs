@@ -22,7 +22,9 @@ use stellar_log::LogGuard;
 use stellar_player::player::PlayerTask;
 use stellar_player::ports::{PlayerPeersPort, PlayerResourcesAdapter};
 use stellar_sync::devices::DevicesState;
-use stellar_sync::peers::{PeersDatabaseAdapter, PeersSchemaAdapter, PeersTask};
+use stellar_sync::peers::{
+    PeersDatabaseAdapter, PeersLibraryIdPort, PeersSchemaAdapter, PeersTask,
+};
 use stellar_sync::resources::PeersResourcesAdapter;
 use stellar_sync::schema::{Schema, SchemaStoreTask, default_schema};
 use stellar_sync::{EndpointId, PublicKey, SecretKey, devices::DevicesTask};
@@ -770,6 +772,25 @@ fn run_core_thread(
         let endpoint_id = EndpointId::from(public_key);
         let author = AuthorId::from_slice(public_key.as_bytes());
 
+        let library_id_path = data_dir.join("library_id");
+        let library_id = if library_id_path.exists() {
+            let library_id_bytes =
+                std::fs::read(&library_id_path).context("Failed to read library_id file")?;
+            Uuid::from_bytes(
+                library_id_bytes
+                    .as_slice()
+                    .try_into()
+                    .context("Failed to parse library_id file")?,
+            )
+        } else {
+            let new_library_id = Uuid::new_v4();
+            std::fs::write(&library_id_path, new_library_id.into_bytes())
+                .context("Failed to write library_id file")?;
+            new_library_id
+        };
+
+        let peers_library_id = Arc::new(CorePeersLibraryIdAdapter { library_id });
+
         let database = Database::open(&data_dir).context("Failed to open database")?;
 
         let cancellation_token = CancellationToken::new();
@@ -805,6 +826,7 @@ fn run_core_thread(
 
         let peers = PeersTask::spawn(
             cancellation_token.child_token(),
+            peers_library_id,
             PeersDatabaseAdapter::new(database.clone()),
             PeersSchemaAdapter::new(schema.clone()),
             PeersResourcesAdapter::new(database.clone(), author, resources_cache_dir),
@@ -908,6 +930,21 @@ impl PlayerPeersPort for CorePlayerPeersAdapter {
                 relation_direction,
             )
             .await
+    }
+}
+
+struct CorePeersLibraryIdAdapter {
+    library_id: Uuid,
+}
+
+#[async_trait::async_trait]
+impl PeersLibraryIdPort for CorePeersLibraryIdAdapter {
+    async fn library_id(&self) -> Uuid {
+        self.library_id
+    }
+
+    async fn notify_new_library(&self, library_id: Uuid, schema: Schema) {
+        println!("new library: {library_id}, local is {}", self.library_id);
     }
 }
 

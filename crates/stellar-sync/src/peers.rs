@@ -6,6 +6,10 @@ use crate::{
         PeerDifferenceServerTask, PeerIncrementalServerTask, PeerSyncClientTask,
         PeerSyncServerTask, SyncManager, SyncServerMessage,
     },
+    handshake::{
+        HandshakeClientMessage, HandshakeServerMessage, PeerHandshakeClientTask,
+        PeerHandshakeServerTask,
+    },
     protocol::StreamHeader,
     resources::{
         PeerResourceClientTask, PeerResourceServerTask, PeersResourcesPort, ResourceClientMessage,
@@ -36,6 +40,7 @@ use stellar_graph::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Handle to the peers task
 #[derive(Debug, Clone)]
@@ -48,6 +53,7 @@ pub struct PeersTask {
 impl PeersTask {
     pub fn spawn(
         cancellation_token: CancellationToken,
+        library_id: Arc<dyn PeersLibraryIdPort>,
         database: Arc<dyn PeersDatabasePort>,
         schema: Arc<dyn PeersSchemaPort>,
         resources: Arc<dyn PeersResourcesPort>,
@@ -69,6 +75,7 @@ impl PeersTask {
                     .run(
                         devices_rx,
                         cancellation_token,
+                        library_id,
                         database,
                         schema,
                         resources,
@@ -164,6 +171,7 @@ impl Peers {
         &mut self,
         mut devices_rx: watch::Receiver<Vec<Device>>,
         cancellation_token: CancellationToken,
+        library_id: Arc<dyn PeersLibraryIdPort>,
         database: Arc<dyn PeersDatabasePort>,
         schema: Arc<dyn PeersSchemaPort>,
         resources: Arc<dyn PeersResourcesPort>,
@@ -268,7 +276,7 @@ impl Peers {
                         self.peer_tasks.get(&connection_id.endpoint_id).unwrap().cancel();
                     }
 
-                    let peer = PeerTask::spawn(side, cancellation_token.child_token(), database.clone(),schema.clone(), resources.clone(), sync_manager.clone(), peer_exited_tx.clone(), connection_id, connection);
+                    let peer = PeerTask::spawn(side, cancellation_token.child_token(), library_id.clone(), database.clone(),schema.clone(), resources.clone(), sync_manager.clone(), peer_exited_tx.clone(), connection_id, connection);
                     self.peer_tasks.insert(peer.endpoint_id(), peer);
                 }
 
@@ -331,6 +339,7 @@ impl PeerTask {
     pub fn spawn(
         side: PeerSide,
         cancellation_token: CancellationToken,
+        library_id: Arc<dyn PeersLibraryIdPort>,
         database: Arc<dyn PeersDatabasePort>,
         schema: Arc<dyn PeersSchemaPort>,
         resources: Arc<dyn PeersResourcesPort>,
@@ -352,6 +361,7 @@ impl PeerTask {
                     .run(
                         side,
                         cancellation_token,
+                        library_id,
                         database,
                         schema,
                         resources,
@@ -395,6 +405,7 @@ impl Peer {
         &mut self,
         side: PeerSide,
         cancellation_token: CancellationToken,
+        library_id: Arc<dyn PeersLibraryIdPort>,
         database: Arc<dyn PeersDatabasePort>,
         schema: Arc<dyn PeersSchemaPort>,
         resources: Arc<dyn PeersResourcesPort>,
@@ -404,18 +415,71 @@ impl Peer {
     ) -> Result<(), anyhow::Error> {
         tracing::debug!("Peer starting");
 
+        // Start handshake if we're the outgoing side
+        if side == PeerSide::Outgoing {
+            PeerHandshakeClientTask::spawn(library_id.clone(), schema.clone(), connection.clone());
+        }
+
+        // Loop until handshake finishes
+        loop {
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    tracing::debug!("Peer task cancelled");
+                    connection.close(1, b"close");
+                }
+
+                _ = connection.closed() => {
+                    tracing::debug!("Connection closed");
+                    break;
+                }
+
+                Some(message) = message_rx.recv() => {
+                    match message {
+                        PeerMessage::DownloadAudioResource { result_tx, .. } => {
+                            let _ = result_tx.send(Err(anyhow::anyhow!("Handshake not finished")));
+                        }
+                    }
+                }
+
+                result = connection.accept_bi() => {
+                    match result {
+                        Ok((tx, mut rx)) => {
+                            let Some(stream_header_result) = rx.next().await else {
+                                tracing::error!("Stream closed before stream header was read");
+                                continue;
+                            };
+                            let stream_header_bytes = stream_header_result.context("Error reading stream header")?;
+                            let stream_header = StreamHeader::decode(&stream_header_bytes).context("Error decoding stream header")?;
+
+                            match stream_header {
+                                StreamHeader::Handshake => {
+                                    let tx = MessageSink::<HandshakeServerMessage>::new(tx);
+                                    let rx = MessageStream::<HandshakeClientMessage>::new(rx);
+                                    PeerHandshakeServerTask::spawn(
+                                        library_id.clone(),
+                                        schema.clone(),
+                                        tx,
+                                        rx,
+                                    );
+                                }
+                                _ => {
+                                    tracing::error!("Received invalid stream during handshake: {stream_header:?}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("Error accepting stream: {e:?}");
+                        }
+                    }
+                }
+            }
+        }
+
         // Subscribe to incremental changes immediately after connecting. Incremental sync only
         // starts after the full sync finishes, but the full sync snapshots the graph when it
         // starts, so we need to subscribe to incremental changes before that to not miss changes
         // that happen during the sync.
         let mut incremental_changes = Some(database.subscribe_local());
-
-        let (mut tx, mut rx) = {
-            match side {
-                PeerSide::Incoming => connection.accept_bi().await?,
-                PeerSide::Outgoing => connection.open_bi().await?,
-            }
-        };
 
         // Start syncing if we're the outgoing side
         if side == PeerSide::Outgoing {
@@ -473,6 +537,16 @@ impl Peer {
                             let stream_header = StreamHeader::decode(&stream_header_bytes).context("Error decoding stream header")?;
 
                             match stream_header {
+                                StreamHeader::Handshake => {
+                                    let tx = MessageSink::<HandshakeServerMessage>::new(tx);
+                                    let rx = MessageStream::<HandshakeClientMessage>::new(rx);
+                                    PeerHandshakeServerTask::spawn(
+                                        library_id.clone(),
+                                        schema.clone(),
+                                        tx,
+                                        rx,
+                                    );
+                                }
                                 StreamHeader::Sync => {
                                     let tx = MessageSink::<SyncServerMessage>::new(tx);
                                     PeerSyncServerTask::spawn(database.clone(), sync_manager.clone(), tx);
@@ -715,6 +789,13 @@ impl PeersSchemaPort for PeersSchemaAdapter {
     async fn merge_doc(&self, doc: AutoCommit) -> Result<(), anyhow::Error> {
         self.schema.merge_doc_for_sync(doc).await
     }
+}
+
+#[async_trait]
+pub trait PeersLibraryIdPort: Send + Sync {
+    async fn library_id(&self) -> Uuid;
+
+    async fn notify_new_library(&self, library_id: Uuid, schema: Schema);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
