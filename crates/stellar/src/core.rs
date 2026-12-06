@@ -671,8 +671,9 @@ impl Core {
     ///
     /// This will
     /// 1. Replace the local schema with the remote schema
-    /// 2. Replace the local library ID with the remote library ID
-    /// 3. Disconnect from all peers to resolve mismatched libraries and detect newly mismatched libraries
+    /// 2. Notify the app of the schema change
+    /// 3. Replace the local library ID with the remote library ID
+    /// 4. Disconnect from all peers to resolve mismatched libraries and detect newly mismatched libraries
     ///
     /// The caller should
     /// 1. Call TODO to convert local entities, relations, and attributes to the remote kinds
@@ -684,6 +685,9 @@ impl Core {
         self.schema
             .replace_doc_for_convert(convert_notification.doc_bytes)
             .await?;
+
+        self.schema_change_handler
+            .on_change(convert_notification.schema);
 
         self.library_id_store.set(convert_notification.library_id)?;
 
