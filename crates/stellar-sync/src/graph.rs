@@ -91,6 +91,10 @@ impl PeerSyncClientTask {
             let _ = rx.stop(0);
         }
 
+        if !protocol.is_finished() {
+            anyhow::bail!("Sync stream closed without protocol finishing");
+        }
+
         let difference = protocol.finish();
 
         {
@@ -102,7 +106,7 @@ impl PeerSyncClientTask {
 
             tx.send(difference)
                 .await
-                .context("Faild to send DifferenceClientMessage")?;
+                .context("Failed to send DifferenceClientMessage")?;
 
             let Some(message) = rx.next().await else {
                 anyhow::bail!("DifferenceServerMessage stream closed");
