@@ -48,6 +48,7 @@ import org.jetbrains.compose.resources.Font
 import stellar.shared.generated.resources.Res
 import stellar.shared.generated.resources.tahoma
 import uniffi.stellar.Core
+import uniffi.stellar.logError
 
 @Composable
 fun Mainframe(
@@ -92,39 +93,7 @@ fun Mainframe(
 
     val currentRoute = backStack.lastOrNull() ?: EmptyRoute
 
-    val coroutineScope = rememberCoroutineScope()
-
-    val lastConvertNotification by convertNotificationManager.lastConvertNotificationState.collectAsState()
-    var convertDialogVisible by
-        remember(lastConvertNotification) {
-            mutableStateOf(lastConvertNotification != null)
-        }
-    val hideConvertDialog = { convertDialogVisible = false }
-
-    val convertNotification = lastConvertNotification
-    if (convertDialogVisible && convertNotification != null) {
-        AlertDialog(
-            title = @Composable {
-                Text("Convert library?")
-            },
-            confirmButton = @Composable {
-                Button("Convert", onClick = {
-                    coroutineScope.launch {
-                        core.convertLibrary(convertNotification)
-                        hideConvertDialog()
-                        convertNotificationManager.clearLastConvertNotification()
-                    }
-                })
-            },
-            dismissButton = @Composable {
-                Button("Dismiss", onClick = hideConvertDialog)
-            },
-            text = @Composable {
-                Text("Connected to ${convertNotification.endpointId.toHexString().slice(0..6)}")
-            },
-            onDismissRequest = hideConvertDialog,
-        )
-    }
+    ConvertNotificationDialog(core, convertNotificationManager)
 
     Column(
         Modifier.pointerInput(Unit) {
@@ -215,6 +184,56 @@ fun Mainframe(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun ConvertNotificationDialog(
+    core: Core,
+    convertNotificationManager: ConvertNotificationManager,
+) {
+    val coroutineScope = rememberCoroutineScope()
+
+    val lastConvertNotification by convertNotificationManager.lastConvertNotificationState.collectAsState()
+    var isVisible by
+        remember(lastConvertNotification) {
+            mutableStateOf(lastConvertNotification != null)
+        }
+    val hideConvertDialog = { isVisible = false }
+
+    var isLoading by remember { mutableStateOf(false) }
+
+    val convertNotification = lastConvertNotification
+    if (isVisible && convertNotification != null) {
+        AlertDialog(
+            title = @Composable {
+                Text("Convert library?")
+            },
+            confirmButton = @Composable {
+                Button("Convert", onClick = {
+                    if (isLoading) return@Button
+
+                    coroutineScope.launch {
+                        isLoading = true
+                        try {
+                            core.convertLibrary(convertNotification)
+                            convertNotificationManager.clearLastConvertNotification()
+                        } catch (e: Exception) {
+                            logError("failed to convert library: $e")
+                        } finally {
+                            isLoading = false
+                        }
+                    }
+                })
+            },
+            dismissButton = @Composable {
+                Button("Dismiss", onClick = hideConvertDialog)
+            },
+            text = @Composable {
+                Text("Connected to ${convertNotification.endpointId.toHexString().slice(0..6)}")
+            },
+            onDismissRequest = hideConvertDialog,
+        )
     }
 }
 

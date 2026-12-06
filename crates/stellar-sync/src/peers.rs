@@ -318,8 +318,7 @@ impl Peers {
                                 peer_task.cancel();
                             }
 
-                            // TODO: wait for shutdown properly?
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            // TODO: wait for shutdown properly before reconnecting?
 
                             // TODO: un-copy-paste this from devices_rx.changed()
                             let devices = devices_rx.borrow().clone();
