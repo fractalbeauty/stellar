@@ -2,6 +2,7 @@ use anyhow::Context;
 use automerge::{AutoCommit, ROOT};
 use automorph::Automorph;
 use futures::{SinkExt, StreamExt, channel::oneshot};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -23,6 +24,7 @@ impl PeerHandshakeClientTask {
         library_id: Arc<dyn PeersLibraryIdPort>,
         schema: Arc<dyn PeersSchemaPort>,
         connection: Arc<dyn PeerConnection>,
+        server_endpoint_id: EndpointId,
     ) -> Self {
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -30,7 +32,7 @@ impl PeerHandshakeClientTask {
             async move {
                 tracing::debug!("Peer handshake client task starting");
 
-                let result = Self::run(library_id, schema, connection).await;
+                let result = Self::run(library_id, schema, connection, server_endpoint_id).await;
 
                 match result {
                     Ok(result) => {
@@ -59,6 +61,7 @@ impl PeerHandshakeClientTask {
         library_id: Arc<dyn PeersLibraryIdPort>,
         schema: Arc<dyn PeersSchemaPort>,
         connection: Arc<dyn PeerConnection>,
+        server_endpoint_id: EndpointId,
     ) -> Result<bool, anyhow::Error> {
         let (mut tx, mut rx) =
             open_message_stream::<HandshakeClientMessage, HandshakeServerMessage>(
@@ -97,7 +100,7 @@ impl PeerHandshakeClientTask {
 
             // Notify core
             library_id
-                .notify_new_library(server_library_id, server_schema)
+                .notify_new_library(server_endpoint_id, server_library_id, server_schema)
                 .await;
 
             // Also send the client's schema if the library IDs are not the same
@@ -128,6 +131,7 @@ impl PeerHandshakeServerTask {
         schema: Arc<dyn PeersSchemaPort>,
         tx: MessageSink<HandshakeServerMessage>,
         rx: MessageStream<HandshakeClientMessage>,
+        client_endpoint_id: EndpointId,
     ) -> Self {
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -135,7 +139,7 @@ impl PeerHandshakeServerTask {
             async move {
                 tracing::debug!("Peer handshake server task starting");
 
-                let result = Self::run(library_id, schema, tx, rx).await;
+                let result = Self::run(library_id, schema, tx, rx, client_endpoint_id).await;
 
                 match result {
                     Ok(result) => {
@@ -165,6 +169,7 @@ impl PeerHandshakeServerTask {
         schema: Arc<dyn PeersSchemaPort>,
         mut tx: MessageSink<HandshakeServerMessage>,
         mut rx: MessageStream<HandshakeClientMessage>,
+        client_endpoint_id: EndpointId,
     ) -> Result<bool, anyhow::Error> {
         let client_message = rx
             .next()
@@ -212,7 +217,7 @@ impl PeerHandshakeServerTask {
 
             // Notify core
             library_id
-                .notify_new_library(client_library_id, server_schema)
+                .notify_new_library(client_endpoint_id, client_library_id, server_schema)
                 .await;
 
             Ok(false)

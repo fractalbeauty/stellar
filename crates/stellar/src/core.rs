@@ -943,8 +943,11 @@ impl PeersLibraryIdPort for CorePeersLibraryIdAdapter {
         self.library_id
     }
 
-    async fn notify_new_library(&self, library_id: Uuid, schema: Schema) {
-        println!("new library: {library_id}, local is {}", self.library_id);
+    async fn notify_new_library(&self, endpoint_id: EndpointId, library_id: Uuid, schema: Schema) {
+        println!(
+            "new library on {endpoint_id}: {library_id}, local is {}",
+            self.library_id
+        );
     }
 }
 

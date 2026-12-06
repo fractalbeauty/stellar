@@ -72,7 +72,8 @@ pub trait PeerConnection: Send + Sync {
 
 fn framed(tx: BoxSendStream, rx: BoxRecvStream) -> (FramedSendStream, FramedRecvStream) {
     let tx = FramedWrite::new(tx, LengthDelimitedCodec::new());
-    let rx = FramedRead::new(rx, LengthDelimitedCodec::new());
+    let rx: FramedRead<Box<dyn PeerRecvStream>, LengthDelimitedCodec> =
+        FramedRead::new(rx, LengthDelimitedCodec::new());
 
     (tx, rx)
 }

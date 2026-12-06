@@ -368,6 +368,7 @@ impl PeerTask {
                         resources,
                         sync_manager,
                         message_rx,
+                        connection_id,
                         connection,
                     )
                     .await;
@@ -412,6 +413,7 @@ impl Peer {
         resources: Arc<dyn PeersResourcesPort>,
         sync_manager: SyncManager,
         mut message_rx: mpsc::UnboundedReceiver<PeerMessage>,
+        connection_id: ConnectionId,
         connection: Arc<dyn PeerConnection>,
     ) -> Result<(), anyhow::Error> {
         tracing::debug!("Peer starting");
@@ -423,6 +425,7 @@ impl Peer {
                 library_id.clone(),
                 schema.clone(),
                 connection.clone(),
+                connection_id.endpoint_id,
             );
             handshake_result = Some(client.result().boxed());
         }
@@ -477,6 +480,7 @@ impl Peer {
                                         schema.clone(),
                                         tx,
                                         rx,
+                                        connection_id.endpoint_id,
                                     );
                                     handshake_result = Some(server.result().boxed());
                                 }
@@ -556,14 +560,7 @@ impl Peer {
 
                             match stream_header {
                                 StreamHeader::Handshake => {
-                                    let tx = MessageSink::<HandshakeServerMessage>::new(tx);
-                                    let rx = MessageStream::<HandshakeClientMessage>::new(rx);
-                                    PeerHandshakeServerTask::spawn(
-                                        library_id.clone(),
-                                        schema.clone(),
-                                        tx,
-                                        rx,
-                                    );
+                                    tracing::error!("Received invalid stream after handshake: {stream_header:?}");
                                 }
                                 StreamHeader::Sync => {
                                     let tx = MessageSink::<SyncServerMessage>::new(tx);
@@ -813,7 +810,7 @@ impl PeersSchemaPort for PeersSchemaAdapter {
 pub trait PeersLibraryIdPort: Send + Sync {
     async fn library_id(&self) -> Uuid;
 
-    async fn notify_new_library(&self, library_id: Uuid, schema: Schema);
+    async fn notify_new_library(&self, endpoint_id: EndpointId, library_id: Uuid, schema: Schema);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
