@@ -1,5 +1,8 @@
 use crate::{
-    connection::{IrohPeerConnection, Message, MessageSink, MessageStream, PeerConnection},
+    connection::{
+        FramedRecvStream, FramedSendStream, IrohPeerConnection, Message, MessageSink,
+        MessageStream, PeerConnection,
+    },
     devices::Device,
     graph::{
         DifferenceClientMessage, DifferenceServerMessage, IncrementalMessage,
@@ -28,7 +31,7 @@ use iroh::{Endpoint, EndpointId, SecretKey, endpoint::Connection};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
     time::Duration,
 };
 use stellar_graph::{
@@ -488,6 +491,8 @@ impl Peer {
             handshake_result = Some(client.result().boxed());
         }
 
+        let mut queued_streams = Vec::new();
+
         // Loop until handshake finishes
         loop {
             tokio::select! {
@@ -543,7 +548,11 @@ impl Peer {
                                     handshake_result = Some(server.result().boxed());
                                 }
                                 _ => {
-                                    tracing::error!("Received invalid stream during handshake: {stream_header:?}");
+                                    // TODO: maybe there is a better way to do this. i think the problem is that the client finishes its handshake
+                                    // before the server exits the handshake loop, so the client opens the initial sync streams but the server
+                                    // hasn't received the handshake result yet so the connections get accepted here instead of in the main loop.
+                                    tracing::debug!("Queueing invalid stream during handshake: {stream_header:?}");
+                                    queued_streams.push((stream_header, tx, rx));
                                 }
                             }
                         }
@@ -559,11 +568,13 @@ impl Peer {
         // starts after the full sync finishes, but the full sync snapshots the graph when it
         // starts, so we need to subscribe to incremental changes before that to not miss changes
         // that happen during the sync.
-        let mut incremental_changes = Some(database.subscribe_local());
+        let incremental_changes = Arc::new(SyncMutex::new(Some(database.subscribe_local())));
 
         // Start syncing if we're the outgoing side
         if side == PeerSide::Outgoing {
             let incremental_changes = incremental_changes
+                .lock()
+                .unwrap()
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("Incremental subscription already consumed"))?;
             PeerSyncClientTask::spawn(
@@ -573,6 +584,33 @@ impl Peer {
                 incremental_changes,
             );
             PeerSchemaClientTask::spawn(schema.clone(), connection.clone());
+        }
+
+        // Handle queued streams
+        for (stream_header, tx, rx) in queued_streams {
+            tokio::spawn({
+                let database = database.clone();
+                let schema = schema.clone();
+                let resources = resources.clone();
+                let sync_manager = sync_manager.clone();
+                let connection = connection.clone();
+                let incremental_changes = incremental_changes.clone();
+                async move {
+                    if let Err(error) = Self::handle_stream_with_header(
+                        database,
+                        schema,
+                        resources,
+                        sync_manager,
+                        connection,
+                        incremental_changes,
+                        stream_header,
+                        tx,
+                        rx,
+                    ) {
+                        tracing::error!("Failed to handle stream: {error}");
+                    }
+                }
+            });
         }
 
         loop {
@@ -608,57 +646,108 @@ impl Peer {
                 // the task will probably need have clones of everything to hand out
                 result = connection.accept_bi() => {
                     match result {
-                        Ok((tx, mut rx)) => {
-                            let Some(stream_header_result) = rx.next().await else {
-                                tracing::error!("Stream closed before stream header was read");
-                                continue;
-                            };
-                            let stream_header_bytes = stream_header_result.context("Error reading stream header")?;
-                            let stream_header = StreamHeader::decode(&stream_header_bytes).context("Error decoding stream header")?;
-
-                            match stream_header {
-                                StreamHeader::Handshake => {
-                                    tracing::error!("Received invalid stream after handshake: {stream_header:?}");
+                        Ok((tx, rx)) => {
+                            tokio::spawn({
+                                let database = database.clone();
+                                let schema = schema.clone();
+                                let resources = resources.clone();
+                                let sync_manager = sync_manager.clone();
+                                let connection = connection.clone();
+                                let incremental_changes = incremental_changes.clone();
+                                async move {
+                                    if let Err(error) = Self::handle_stream(database, schema, resources, sync_manager, connection, incremental_changes, tx, rx).await {
+                                        tracing::error!("Failed to handle stream: {error}");
+                                    }
                                 }
-                                StreamHeader::Sync => {
-                                    let tx = MessageSink::<SyncServerMessage>::new(tx);
-                                    PeerSyncServerTask::spawn(database.clone(), sync_manager.clone(), tx);
-                                },
-                                StreamHeader::Difference => {
-                                    let tx = MessageSink::<DifferenceServerMessage>::new(tx);
-                                    let rx = MessageStream::<DifferenceClientMessage>::new(rx);
-                                    let incremental_changes = incremental_changes.take().ok_or_else(|| {
-                                        anyhow::anyhow!("Incremental subscription already consumed but accepted a second Difference stream")
-                                    })?;
-                                    PeerDifferenceServerTask::spawn(
-                                        database.clone(),
-                                        connection.clone(),
-                                        tx,
-                                        rx,
-                                        incremental_changes,
-                                    );
-                                },
-                                StreamHeader::SchemaSync => {
-                                    let tx = MessageSink::<SchemaSyncServerMessage>::new(tx);
-                                    let rx = MessageStream::<SchemaSyncClientMessage>::new(rx);
-                                    PeerSchemaServerTask::spawn(schema.clone(), tx, rx);
-                                }
-                                StreamHeader::Incremental => {
-                                    let rx = MessageStream::<IncrementalMessage>::new(rx);
-                                    PeerIncrementalServerTask::spawn(database.clone(), rx);
-                                }
-                                StreamHeader::Resource => {
-                                    let tx = MessageSink::<ResourceServerMessage>::new(tx);
-                                    let rx = MessageStream::<ResourceClientMessage>::new(rx);
-                                    PeerResourceServerTask::spawn(resources.clone(), tx, rx);
-                                }
-                            }
+                            });
                         }
                         Err(e) => {
                             tracing::error!("Error accepting stream: {e:?}");
                         }
                     }
                 }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_stream(
+        database: Arc<dyn PeersDatabasePort>,
+        schema: Arc<dyn PeersSchemaPort>,
+        resources: Arc<dyn PeersResourcesPort>,
+        sync_manager: SyncManager,
+        connection: Arc<dyn PeerConnection>,
+        incremental_changes: Arc<SyncMutex<Option<mpsc::UnboundedReceiver<StoreChange>>>>,
+        tx: FramedSendStream,
+        mut rx: FramedRecvStream,
+    ) -> Result<(), anyhow::Error> {
+        let Some(stream_header_result) = rx.next().await else {
+            anyhow::bail!("Stream closed before stream header was read");
+        };
+        let stream_header_bytes = stream_header_result.context("Error reading stream header")?;
+        let stream_header =
+            StreamHeader::decode(&stream_header_bytes).context("Error decoding stream header")?;
+
+        Self::handle_stream_with_header(
+            database,
+            schema,
+            resources,
+            sync_manager,
+            connection,
+            incremental_changes,
+            stream_header,
+            tx,
+            rx,
+        )
+    }
+
+    fn handle_stream_with_header(
+        database: Arc<dyn PeersDatabasePort>,
+        schema: Arc<dyn PeersSchemaPort>,
+        resources: Arc<dyn PeersResourcesPort>,
+        sync_manager: SyncManager,
+        connection: Arc<dyn PeerConnection>,
+        incremental_changes: Arc<SyncMutex<Option<mpsc::UnboundedReceiver<StoreChange>>>>,
+        stream_header: StreamHeader,
+        tx: FramedSendStream,
+        rx: FramedRecvStream,
+    ) -> Result<(), anyhow::Error> {
+        match stream_header {
+            StreamHeader::Handshake => {
+                tracing::error!("Received invalid stream after handshake: {stream_header:?}");
+            }
+            StreamHeader::Sync => {
+                let tx = MessageSink::<SyncServerMessage>::new(tx);
+                PeerSyncServerTask::spawn(database.clone(), sync_manager.clone(), tx);
+            }
+            StreamHeader::Difference => {
+                let tx = MessageSink::<DifferenceServerMessage>::new(tx);
+                let rx = MessageStream::<DifferenceClientMessage>::new(rx);
+                let incremental_changes = incremental_changes.lock().unwrap().take().ok_or_else(|| {
+                    anyhow::anyhow!("Incremental subscription already consumed but accepted a second Difference stream")
+                })?;
+                PeerDifferenceServerTask::spawn(
+                    database.clone(),
+                    connection.clone(),
+                    tx,
+                    rx,
+                    incremental_changes,
+                );
+            }
+            StreamHeader::SchemaSync => {
+                let tx = MessageSink::<SchemaSyncServerMessage>::new(tx);
+                let rx = MessageStream::<SchemaSyncClientMessage>::new(rx);
+                PeerSchemaServerTask::spawn(schema.clone(), tx, rx);
+            }
+            StreamHeader::Incremental => {
+                let rx = MessageStream::<IncrementalMessage>::new(rx);
+                PeerIncrementalServerTask::spawn(database.clone(), rx);
+            }
+            StreamHeader::Resource => {
+                let tx = MessageSink::<ResourceServerMessage>::new(tx);
+                let rx = MessageStream::<ResourceClientMessage>::new(rx);
+                PeerResourceServerTask::spawn(resources.clone(), tx, rx);
             }
         }
 
