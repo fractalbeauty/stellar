@@ -5231,6 +5231,7 @@ dependencies = [
  "dua-core",
  "lofty",
  "rayon",
+ "serde",
  "stellar-graph",
  "stellar-resources",
  "tokio",

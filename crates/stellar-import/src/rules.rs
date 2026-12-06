@@ -1,10 +1,11 @@
 use lofty::tag::ItemKey;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use stellar_graph::entity::{
     AttributeKind, EntityKind, RelationDirection, RelationKind, ValueKind,
 };
 
-#[derive(Debug, Clone, automorph::Automorph, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, automorph::Automorph, uniffi::Record)]
 pub struct Rules {
     pub rule: Rule,
     pub entity_key_attributes: HashMap<EntityKind, Vec<AttributeKind>>,
@@ -12,20 +13,20 @@ pub struct Rules {
     pub song_entity: EntityKind,
 }
 
-#[derive(Debug, Clone, automorph::Automorph, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, automorph::Automorph, uniffi::Record)]
 pub struct Rule {
     pub attributes: Vec<AttributeRule>,
     pub relations: Vec<RelationRule>,
 }
 
-#[derive(Debug, Clone, automorph::Automorph, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, automorph::Automorph, uniffi::Record)]
 pub struct AttributeRule {
     pub attribute: AttributeKind,
     pub value: ValueKind,
     pub tag: TagKind,
 }
 
-#[derive(Debug, Clone, automorph::Automorph, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, automorph::Automorph, uniffi::Record)]
 pub struct RelationRule {
     pub relation: RelationKind,
     pub other: EntityKind,
@@ -35,7 +36,18 @@ pub struct RelationRule {
     pub nested_relations: Vec<RelationRule>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, automorph::Automorph, uniffi::Enum)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    automorph::Automorph,
+    uniffi::Enum,
+)]
 pub enum TagKind {
     AlbumTitle,
     AlbumArtist,

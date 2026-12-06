@@ -29,7 +29,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, automorph::Automorph, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, automorph::Automorph, uniffi::Record)]
 pub struct Schema {
     pub graph: GraphSchema,
     pub import_rules: Rules,

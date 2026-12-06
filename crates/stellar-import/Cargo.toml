@@ -13,6 +13,7 @@ automorph = { version = "0.2.0", features = ["uuid"] }
 dua-core = "3.1.0"
 lofty = "0.25.1"
 rayon = "1.12.0"
+serde = { version = "1.0.228", features = ["derive"] }
 tokio = { version = "1.52.3", features = [] }
 tokio-util = "0.7.18"
 tracing = "0.1.44"
