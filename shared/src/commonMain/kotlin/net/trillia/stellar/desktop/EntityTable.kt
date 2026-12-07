@@ -696,12 +696,30 @@ fun formatSlotValue(slot: SlotValue?): String =
 
 fun formatValue(value: Value?): String =
     when (value) {
-        is Value.Bool -> value.v1.toString()
-        is Value.Bytes -> "<bytes>"
-        is Value.Number -> value.v1.toString()
-        is Value.Text -> value.v1
-        is Value.None -> ""
-        null -> ""
+        is Value.Bool -> {
+            value.v1.toString()
+        }
+
+        is Value.Bytes -> {
+            "<bytes>"
+        }
+
+        is Value.Number -> {
+            val value = value.v1.toFloat()
+            formatFloat(value, 0)
+        }
+
+        is Value.Text -> {
+            value.v1
+        }
+
+        is Value.None -> {
+            ""
+        }
+
+        null -> {
+            ""
+        }
     }
 
 fun formatDurationSlot(slot: SlotValue?): String =

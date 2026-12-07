@@ -2,6 +2,8 @@ package net.trillia.stellar.desktop.table
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -59,13 +61,14 @@ fun TableHeaderColumn(
                 .semantics(mergeDescendants = true) {},
     ) {
         Box(
+            Modifier.fillMaxSize(),
             contentAlignment = Alignment.CenterStart,
         ) {
             Text(
-                columnDefinition.header + " $sort",
-                fontFamily = tahoma,
+                columnDefinition.header, // + " $sort",
+//                fontFamily = tahoma,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.Bold,
                 lineHeight = 1.em,
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,

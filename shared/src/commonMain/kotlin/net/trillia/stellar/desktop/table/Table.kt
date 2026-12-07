@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateSetOf
 import androidx.compose.runtime.remember
@@ -243,8 +244,10 @@ fun <Row> Table(
                                 onColumnTap = onColumnTap,
                             )
 
-                            data.forEachIndexed { rowIndex, row ->
-                                renderRow(rowIndex, row)
+                            key(data) {
+                                data.forEachIndexed { rowIndex, row ->
+                                    renderRow(rowIndex, row)
+                                }
                             }
                         }
                     }
