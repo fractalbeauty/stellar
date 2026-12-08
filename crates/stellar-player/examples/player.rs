@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::Duration};
-use stellar_player::backend::CpalBackendTask;
+use stellar_player::backend::{Backend as _, CpalBackendTask};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -13,7 +14,9 @@ async fn main() {
 
     let path = PathBuf::from(std::env::args().nth(1).expect("Usage: player <path>"));
 
-    let backend = CpalBackendTask::spawn(CancellationToken::new()).unwrap();
+    let (event_tx, _) = mpsc::unbounded_channel();
+
+    let backend = CpalBackendTask::spawn(CancellationToken::new(), event_tx).unwrap();
 
     tracing::info!("Initialized backend");
 

@@ -1,6 +1,7 @@
 use crate::{
-    backend::CpalBackendTask,
+    backend::{Backend, BackendEvent, CpalBackendTask},
     ports::{PlayerPeersPort, PlayerResourcesPort, RelatedAudioResource},
+    queue::{Queue, QueueEntryRequest, QueueItemRequest},
 };
 use anyhow::Context;
 use std::{path::PathBuf, sync::Arc};
@@ -9,9 +10,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
-pub trait Backend: Send + Sync {
-    fn play(&self, path: PathBuf) -> Result<(), anyhow::Error>;
+/// Foreign trait for receiving player events.
+#[uniffi::export(with_foreign)]
+pub trait PlayerEventHandler: Send + Sync {
+    fn on_state_change(&self, state: PlayerState);
 }
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PlayerState {}
 
 /// Handle to the player task.
 pub struct PlayerTask {
@@ -20,8 +26,13 @@ pub struct PlayerTask {
 }
 
 /// Messages to the player task.
+#[derive(Debug)]
 enum PlayerMessage {
     Play { entity: EntityId },
+    QueueFront { entity: EntityId },
+    QueueBack { entity: EntityId },
+    SkipNext,
+    SkipPrevious,
 }
 
 impl PlayerTask {
@@ -29,23 +40,30 @@ impl PlayerTask {
         cancellation_token: CancellationToken,
         resources_port: Arc<dyn PlayerResourcesPort>,
         peers_port: Arc<dyn PlayerPeersPort>,
+        event_handler: Arc<dyn PlayerEventHandler>,
     ) -> Result<Self, anyhow::Error> {
-        let backend = CpalBackendTask::spawn(cancellation_token.child_token())
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let backend = CpalBackendTask::spawn(cancellation_token.child_token(), event_tx)
             .context("Failed to start playback backend")?;
 
         Ok(Self::spawn_with_backend(
             cancellation_token,
             Arc::new(backend),
+            event_rx,
             resources_port,
             peers_port,
+            event_handler,
         ))
     }
 
     fn spawn_with_backend(
         cancellation_token: CancellationToken,
         backend: Arc<dyn Backend>,
+        backend_event_rx: mpsc::UnboundedReceiver<BackendEvent>,
         resources_port: Arc<dyn PlayerResourcesPort>,
         peers_port: Arc<dyn PlayerPeersPort>,
+        event_handler: Arc<dyn PlayerEventHandler>,
     ) -> Self {
         let (message_tx, message_rx) = mpsc::unbounded_channel();
 
@@ -58,7 +76,12 @@ impl PlayerTask {
                     backend,
                     resources_port,
                     peers_port,
+                    event_handler,
                     message_rx,
+                    backend_event_rx,
+                    queue: Queue::new(),
+                    backend_current_item: None,
+                    backend_next_item: None,
                 };
 
                 player.run(cancellation_token).await;
@@ -78,10 +101,44 @@ impl PlayerTask {
         self.cancellation_token.cancel();
     }
 
-    /// Plays the audio related to `entity`.
+    /// Plays the audio related to `entity`, replacing anything that is currently playing.
     pub fn play(&self, entity: EntityId) -> Result<(), anyhow::Error> {
         self.message_tx
             .send(PlayerMessage::Play { entity })
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
+    /// Queues the audio related to `entity` at the front of the queue.
+    pub fn queue_front(&self, entity: EntityId) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::QueueFront { entity })
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
+    /// Queues the audio related to `entity` at the back of the queue.
+    pub fn queue_back(&self, entity: EntityId) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::QueueBack { entity })
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
+    pub fn skip_next(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::SkipNext)
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
+    pub fn skip_previous(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::SkipPrevious)
             .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
 
         Ok(())
@@ -93,7 +150,14 @@ struct Player {
     backend: Arc<dyn Backend>,
     resources_port: Arc<dyn PlayerResourcesPort>,
     peers_port: Arc<dyn PlayerPeersPort>,
+    event_handler: Arc<dyn PlayerEventHandler>,
     message_rx: mpsc::UnboundedReceiver<PlayerMessage>,
+    backend_event_rx: mpsc::UnboundedReceiver<BackendEvent>,
+
+    queue: Queue,
+
+    backend_current_item: Option<u32>,
+    backend_next_item: Option<u32>,
 }
 
 impl Player {
@@ -114,6 +178,20 @@ impl Player {
                     }
                 }
 
+                Some(backend_event) = self.backend_event_rx.recv() => {
+                    tokio::select! {
+                        result = self.handle_backend_event(backend_event) => {
+                            if let Err(error) = result {
+                                error!(?error, "Failed to handle backend event");
+                            }
+                        }
+                        _ = cancellation_token.cancelled() => {
+                            debug!("Cancelled");
+                            break;
+                        }
+                    }
+                }
+
                 _ = cancellation_token.cancelled() => {
                     debug!("Cancelled");
                     break;
@@ -122,13 +200,107 @@ impl Player {
         }
     }
 
-    async fn handle_message(&self, message: PlayerMessage) -> Result<(), anyhow::Error> {
+    async fn handle_message(&mut self, message: PlayerMessage) -> Result<(), anyhow::Error> {
+        tracing::debug!("Received PlayerMessage: {message:?}");
+
         match message {
-            PlayerMessage::Play { entity } => self.play(entity).await,
+            PlayerMessage::Play { entity } => {
+                self.queue
+                    .play(QueueEntryRequest::Item(QueueItemRequest { entity }))?;
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::QueueFront { entity } => {
+                self.queue
+                    .queue_front(QueueEntryRequest::Item(QueueItemRequest { entity }));
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::QueueBack { entity } => {
+                self.queue
+                    .queue_back(QueueEntryRequest::Item(QueueItemRequest { entity }));
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::SkipNext => {
+                self.queue.skip_next();
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::SkipPrevious => {
+                self.queue.skip_previous();
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
         }
     }
 
-    async fn play(&self, entity: EntityId) -> Result<(), anyhow::Error> {
+    async fn handle_backend_event(&mut self, event: BackendEvent) -> Result<(), anyhow::Error> {
+        tracing::debug!("Received BackendEvent: {event:?}");
+
+        match event {
+            BackendEvent::Finished => {
+                // Advance the queue
+                self.queue.skip_next();
+
+                // The backend already started playing the next item automatically
+                self.backend_current_item = self.backend_next_item;
+
+                self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+        }
+    }
+
+    // TODO: if we skip forward, we should reuse next_item instead of replacing both current and next with new streams
+    async fn update_backend(&mut self) -> Result<(), anyhow::Error> {
+        if let current_item = self.queue.current_item()
+            && current_item.map(|item| item.id) != self.backend_current_item
+            && let Some(current_item) = current_item
+        {
+            tracing::debug!("Backend current item does not match queue current item, updating");
+
+            let path = self.resolve_entity_audio(current_item.entity).await?;
+
+            self.backend.play(path)?;
+
+            self.backend_current_item = Some(current_item.id);
+        }
+
+        if let next_item = self.queue.next_item()
+            && next_item.map(|item| item.id) != self.backend_next_item
+            && let Some(next_item) = next_item
+        {
+            tracing::debug!("Backend next item does not match queue next item, updating");
+
+            let path = self.resolve_entity_audio(next_item.entity).await?;
+
+            self.backend.play_next(path)?;
+
+            self.backend_next_item = Some(next_item.id);
+        }
+
+        Ok(())
+    }
+
+    async fn resolve_entity_audio(&self, entity: EntityId) -> Result<PathBuf, anyhow::Error> {
         let related_audio_resources = self.resources_port.list_related_audio_resources(entity)?;
 
         let source = choose_audio_resource(
@@ -153,7 +325,12 @@ impl Player {
                 .with_context(|| format!("Failed to download audio for {entity:?}"))?,
         };
 
-        self.backend.play(path)
+        Ok(path)
+    }
+
+    fn handle_state_change(&self) {
+        // TODO
+        self.event_handler.on_state_change(PlayerState {});
     }
 }
 
@@ -202,9 +379,17 @@ pub fn choose_audio_resource(
 #[cfg(test)]
 mod test {
     use super::{Backend, PlayerTask};
-    use crate::ports::{PlayerPeersPort, PlayerResourcesPort, RelatedAudioResource};
+    use crate::{
+        player::{PlayerEventHandler, PlayerState},
+        ports::{PlayerPeersPort, PlayerResourcesPort, RelatedAudioResource},
+    };
     use async_trait::async_trait;
-    use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::Mutex, time::Duration};
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
     use stellar_graph::entity::{
         AuthorId, EntityId, EntityKind, RelationDirection, RelationKind, Timestamp, Version,
     };
@@ -227,6 +412,10 @@ mod test {
         fn play(&self, path: PathBuf) -> Result<(), anyhow::Error> {
             self.played_tx.send(path)?;
             Ok(())
+        }
+
+        fn play_next(&self, _path: PathBuf) -> Result<(), anyhow::Error> {
+            unimplemented!()
         }
     }
 
@@ -282,6 +471,12 @@ mod test {
         }
     }
 
+    struct TestPlayerEventHandler;
+
+    impl PlayerEventHandler for TestPlayerEventHandler {
+        fn on_state_change(&self, _state: PlayerState) {}
+    }
+
     fn make_related_audio_resource(device: AuthorId, path: &str) -> RelatedAudioResource {
         let version = Version::new(Timestamp::new(0), device);
 
@@ -329,11 +524,15 @@ mod test {
             downloads: Mutex::new(Vec::new()),
         });
 
+        let (_, backend_event_rx) = mpsc::unbounded_channel();
+
         let player = PlayerTask::spawn_with_backend(
             CancellationToken::new(),
             Arc::new(FakeBackend { played_tx }),
+            backend_event_rx,
             Arc::new(FakeResources { related }),
             peers.clone(),
+            Arc::new(TestPlayerEventHandler),
         );
 
         Test {

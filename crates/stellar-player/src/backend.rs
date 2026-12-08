@@ -1,4 +1,3 @@
-use crate::player::Backend;
 use anyhow::Context;
 use cpal::{
     FromSample, OutputCallbackInfo, Sample, SampleFormat, Stream,
@@ -20,6 +19,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+pub trait Backend: Send + Sync {
+    fn play(&self, path: PathBuf) -> Result<(), anyhow::Error>;
+    fn play_next(&self, path: PathBuf) -> Result<(), anyhow::Error>;
+}
+
+#[derive(Debug)]
+pub enum BackendEvent {
+    Finished,
+}
+
 /// Handle to the cpal backend task
 pub struct CpalBackendTask {
     cancellation_token: CancellationToken,
@@ -29,10 +38,14 @@ pub struct CpalBackendTask {
 /// Messages to the cpal backend task
 pub enum CpalBackendMessage {
     Play { path: PathBuf },
+    PlayNext { path: PathBuf },
 }
 
 impl CpalBackendTask {
-    pub fn spawn(cancellation_token: CancellationToken) -> Result<Self, anyhow::Error> {
+    pub fn spawn(
+        cancellation_token: CancellationToken,
+        event_tx: mpsc::UnboundedSender<BackendEvent>,
+    ) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
 
         let Some(device) = host.default_output_device() else {
@@ -69,61 +82,61 @@ impl CpalBackendTask {
         let stream = match output_config.sample_format() {
             SampleFormat::I8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i8>(data_rx),
+                make_data_callback::<i8>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::I16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i16>(data_rx),
+                make_data_callback::<i16>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::I32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i32>(data_rx),
+                make_data_callback::<i32>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::I64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i64>(data_rx),
+                make_data_callback::<i64>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::U8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u8>(data_rx),
+                make_data_callback::<u8>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::U16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u16>(data_rx),
+                make_data_callback::<u16>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::U32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u32>(data_rx),
+                make_data_callback::<u32>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::U64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u64>(data_rx),
+                make_data_callback::<u64>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::F32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f32>(data_rx),
+                make_data_callback::<f32>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
             SampleFormat::F64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f64>(data_rx),
+                make_data_callback::<f64>(data_rx, event_tx),
                 error_callback,
                 None,
             )?,
@@ -167,10 +180,20 @@ impl CpalBackendTask {
         debug!("Cancelling cpal backend task");
         self.cancellation_token.cancel();
     }
+}
 
-    pub fn play(&self, path: PathBuf) -> Result<(), anyhow::Error> {
+impl Backend for CpalBackendTask {
+    fn play(&self, path: PathBuf) -> Result<(), anyhow::Error> {
         self.message_tx
             .send(CpalBackendMessage::Play { path })
+            .map_err(|_| anyhow::anyhow!("Failed to send, cpal backend task has been dropped"))?;
+
+        Ok(())
+    }
+
+    fn play_next(&self, path: PathBuf) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(CpalBackendMessage::PlayNext { path })
             .map_err(|_| anyhow::anyhow!("Failed to send, cpal backend task has been dropped"))?;
 
         Ok(())
@@ -222,6 +245,20 @@ impl CpalBackend {
                     })
                     .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
             }
+            CpalBackendMessage::PlayNext { path } => {
+                let (consumer, done, thread) =
+                    crate::decode::spawn_decode(path, self.sample_rate, self.channels)?;
+
+                self.data_tx
+                    .send(DataCallbackMessage::PlayNext {
+                        buffer: DataCallbackBuffer {
+                            buffer: consumer,
+                            done,
+                            thread,
+                        },
+                    })
+                    .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
+            }
         }
 
         Ok(())
@@ -230,6 +267,7 @@ impl CpalBackend {
 
 fn make_data_callback<T: Sample + FromSample<f32>>(
     mut rx: mpsc::UnboundedReceiver<DataCallbackMessage>,
+    event_tx: mpsc::UnboundedSender<BackendEvent>,
 ) -> impl FnMut(&mut [T], &OutputCallbackInfo) {
     let mut state = DataCallbackState {
         current: None,
@@ -273,6 +311,8 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             debug!("Finished current buffer");
             state.current = state.next.take();
             state.next = None;
+
+            let _ = event_tx.send(BackendEvent::Finished);
         } else if state
             .current
             .as_ref()
@@ -297,10 +337,4 @@ struct DataCallbackBuffer {
     buffer: CachingCons<Arc<HeapRb<f32>>>,
     done: Arc<AtomicBool>,
     thread: Thread,
-}
-
-impl Backend for CpalBackendTask {
-    fn play(&self, path: PathBuf) -> Result<(), anyhow::Error> {
-        CpalBackendTask::play(self, path)
-    }
 }
