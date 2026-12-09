@@ -1,10 +1,14 @@
 use crate::{
+    atomic_float::AtomicF64,
     backend::{Backend, BackendEvent, CpalBackendTask},
     ports::{PlayerPeersPort, PlayerResourcesPort, RelatedAudioResource},
     queue::{Queue, QueueEntryRequest, QueueItemRequest},
 };
 use anyhow::Context;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+};
 use stellar_graph::entity::{AuthorId, EntityId, RelationDirection, RelationKind};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,12 +21,17 @@ pub trait PlayerEventHandler: Send + Sync {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct PlayerState {}
+pub struct PlayerState {
+    current: Option<EntityId>,
+    // duration: ,
+    // queue: ,
+}
 
 /// Handle to the player task.
 pub struct PlayerTask {
     cancellation_token: CancellationToken,
     message_tx: mpsc::UnboundedSender<PlayerMessage>,
+    progress_seconds: Arc<AtomicF64>,
 }
 
 /// Messages to the player task.
@@ -44,8 +53,14 @@ impl PlayerTask {
     ) -> Result<Self, anyhow::Error> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        let backend = CpalBackendTask::spawn(cancellation_token.child_token(), event_tx)
-            .context("Failed to start playback backend")?;
+        let progress_seconds = Arc::new(AtomicF64::new(0.0));
+
+        let backend = CpalBackendTask::spawn(
+            cancellation_token.child_token(),
+            event_tx,
+            progress_seconds.clone(),
+        )
+        .context("Failed to start playback backend")?;
 
         Ok(Self::spawn_with_backend(
             cancellation_token,
@@ -54,6 +69,7 @@ impl PlayerTask {
             resources_port,
             peers_port,
             event_handler,
+            progress_seconds,
         ))
     }
 
@@ -64,6 +80,7 @@ impl PlayerTask {
         resources_port: Arc<dyn PlayerResourcesPort>,
         peers_port: Arc<dyn PlayerPeersPort>,
         event_handler: Arc<dyn PlayerEventHandler>,
+        progress_seconds: Arc<AtomicF64>,
     ) -> Self {
         let (message_tx, message_rx) = mpsc::unbounded_channel();
 
@@ -93,6 +110,7 @@ impl PlayerTask {
         Self {
             cancellation_token,
             message_tx,
+            progress_seconds,
         }
     }
 
@@ -142,6 +160,10 @@ impl PlayerTask {
             .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
 
         Ok(())
+    }
+
+    pub fn progress_seconds(&self) -> f64 {
+        self.progress_seconds.load(Ordering::Relaxed)
     }
 }
 
@@ -329,8 +351,9 @@ impl Player {
     }
 
     fn handle_state_change(&self) {
-        // TODO
-        self.event_handler.on_state_change(PlayerState {});
+        self.event_handler.on_state_change(PlayerState {
+            current: self.queue.current_item().map(|item| item.entity),
+        });
     }
 }
 
@@ -380,6 +403,7 @@ pub fn choose_audio_resource(
 mod test {
     use super::{Backend, PlayerTask};
     use crate::{
+        atomic_float::AtomicF64,
         player::{PlayerEventHandler, PlayerState},
         ports::{PlayerPeersPort, PlayerResourcesPort, RelatedAudioResource},
     };
@@ -533,6 +557,7 @@ mod test {
             Arc::new(FakeResources { related }),
             peers.clone(),
             Arc::new(TestPlayerEventHandler),
+            Arc::new(AtomicF64::new(0.0)),
         );
 
         Test {

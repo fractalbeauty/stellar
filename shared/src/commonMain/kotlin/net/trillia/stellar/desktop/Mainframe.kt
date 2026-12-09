@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -42,11 +43,14 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import net.trillia.stellar.AppColors
 import net.trillia.stellar.ConvertNotificationManager
 import net.trillia.stellar.DevicesManager
 import net.trillia.stellar.InspectPane
+import net.trillia.stellar.PlayerManager
 import net.trillia.stellar.SchemaManager
 import net.trillia.stellar.mobile.SessionsScreen
 import net.trillia.stellar.runIf
@@ -61,6 +65,7 @@ fun Mainframe(
     core: Core,
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
+    playerManager: PlayerManager,
     convertNotificationManager: ConvertNotificationManager,
 ) {
     val backStack = remember { mutableStateListOf<Route>(SessionsRoute) }
@@ -117,7 +122,7 @@ fun Mainframe(
             }
         },
     ) {
-        Topbar(core = core)
+        Topbar(core = core, playerManager = playerManager)
         Row {
             Sidebar(schemaManager, currentRoute = currentRoute, onNavigate = handleNavigate)
 
@@ -281,7 +286,21 @@ fun Modifier.rightBorder(
 }
 
 @Composable
-fun Topbar(core: Core) =
+fun Topbar(
+    core: Core,
+    playerManager: PlayerManager,
+) {
+    val state by playerManager.playerState.collectAsState()
+
+    var progress by remember { mutableStateOf(0.0) }
+
+    LaunchedEffect(true) {
+        while (isActive) {
+            progress = core.playerProgressSeconds()
+            delay(100L)
+        }
+    }
+
     Row(
         Modifier
             .fillMaxWidth()
@@ -291,7 +310,11 @@ fun Topbar(core: Core) =
     ) {
         Button("prev", onClick = { core.skipPrevious() })
         Button("next", onClick = { core.skipNext() })
+        Text("  progress: ${formatDuration(progress)}")
+//        Text("progress: $progress")
+        Text("  state: $state")
     }
+}
 
 @Composable
 fun Sidebar(

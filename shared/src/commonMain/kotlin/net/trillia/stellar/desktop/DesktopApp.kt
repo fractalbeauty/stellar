@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import net.trillia.stellar.AppColors
 import net.trillia.stellar.ConvertNotificationManager
 import net.trillia.stellar.DevicesManager
+import net.trillia.stellar.PlayerManager
 import net.trillia.stellar.SchemaManager
 import uniffi.stellar.Core
 
@@ -17,6 +18,7 @@ fun DesktopApp(
     core: Core,
     devicesManager: DevicesManager,
     schemaManager: SchemaManager,
+    playerManager: PlayerManager,
     convertNotificationManager: ConvertNotificationManager,
 ) {
     DesktopTheme {
@@ -27,7 +29,7 @@ fun DesktopApp(
                     .safeContentPadding()
                     .fillMaxSize(),
         ) {
-            Mainframe(core, devicesManager, schemaManager, convertNotificationManager)
+            Mainframe(core, devicesManager, schemaManager, playerManager = playerManager, convertNotificationManager)
         }
     }
 }

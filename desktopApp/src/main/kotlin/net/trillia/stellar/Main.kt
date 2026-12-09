@@ -50,7 +50,13 @@ fun main(args: Array<String>) =
                 if (isMobile) {
                     MobileApp(core, devicesManager, schemaManager)
                 } else {
-                    DesktopApp(core, devicesManager, schemaManager, convertNotificationManager)
+                    DesktopApp(
+                        core,
+                        devicesManager,
+                        schemaManager,
+                        playerManager,
+                        convertNotificationManager,
+                    )
                 }
             }
         }

@@ -174,6 +174,15 @@ impl Core {
         Ok(())
     }
 
+    pub fn player_progress_seconds(&self) -> Result<f64, CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        Ok(player.progress_seconds())
+    }
+
     pub async fn start_device_code_flow(&self) -> Result<String, CoreError> {
         let rx = self.devices.start_device_code_flow()?;
 

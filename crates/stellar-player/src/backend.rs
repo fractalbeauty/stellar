@@ -1,3 +1,4 @@
+use crate::atomic_float::AtomicF64;
 use anyhow::Context;
 use cpal::{
     FromSample, OutputCallbackInfo, Sample, SampleFormat, Stream,
@@ -45,6 +46,7 @@ impl CpalBackendTask {
     pub fn spawn(
         cancellation_token: CancellationToken,
         event_tx: mpsc::UnboundedSender<BackendEvent>,
+        progress_seconds: Arc<AtomicF64>,
     ) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
 
@@ -75,6 +77,8 @@ impl CpalBackendTask {
         let sample_rate = output_config.sample_rate() as usize;
         let channels = output_config.channels() as usize;
 
+        let samples_per_second = sample_rate as f64 * channels as f64;
+
         let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let error_callback = |err| error!(?err, "cpal error");
@@ -82,61 +86,61 @@ impl CpalBackendTask {
         let stream = match output_config.sample_format() {
             SampleFormat::I8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i8>(data_rx, event_tx),
+                make_data_callback::<i8>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::I16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i16>(data_rx, event_tx),
+                make_data_callback::<i16>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::I32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i32>(data_rx, event_tx),
+                make_data_callback::<i32>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::I64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i64>(data_rx, event_tx),
+                make_data_callback::<i64>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::U8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u8>(data_rx, event_tx),
+                make_data_callback::<u8>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::U16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u16>(data_rx, event_tx),
+                make_data_callback::<u16>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::U32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u32>(data_rx, event_tx),
+                make_data_callback::<u32>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::U64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u64>(data_rx, event_tx),
+                make_data_callback::<u64>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::F32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f32>(data_rx, event_tx),
+                make_data_callback::<f32>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
             SampleFormat::F64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f64>(data_rx, event_tx),
+                make_data_callback::<f64>(data_rx, event_tx, progress_seconds, samples_per_second),
                 error_callback,
                 None,
             )?,
@@ -268,10 +272,14 @@ impl CpalBackend {
 fn make_data_callback<T: Sample + FromSample<f32>>(
     mut rx: mpsc::UnboundedReceiver<DataCallbackMessage>,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
+    progress_seconds: Arc<AtomicF64>,
+    samples_per_second: f64,
 ) -> impl FnMut(&mut [T], &OutputCallbackInfo) {
     let mut state = DataCallbackState {
         current: None,
         next: None,
+
+        current_progress_samples: 0,
     };
 
     move |output_buffer, _| {
@@ -280,7 +288,7 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             match message {
                 DataCallbackMessage::PlayNow { buffer } => {
                     state.current = Some(buffer);
-                    debug!("Received PlayNow")
+                    state.current_progress_samples = 0;
                 }
                 DataCallbackMessage::PlayNext { buffer } => {
                     state.next = Some(buffer);
@@ -292,12 +300,22 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
         if let Some(current) = &mut state.current {
             let mut buffer_iter = current.buffer.pop_iter();
 
+            let mut samples = 0;
+
             for output_sample in output_buffer {
                 let Some(buffer_sample) = buffer_iter.next() else {
                     break;
                 };
                 *output_sample = Sample::from_sample(buffer_sample);
+                samples += 1;
             }
+
+            // Update progress
+            state.current_progress_samples += samples;
+            progress_seconds.store(
+                state.current_progress_samples as f64 / samples_per_second,
+                Ordering::Relaxed,
+            );
 
             // Wake decoder thread
             current.thread.unpark();
@@ -309,8 +327,10 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             .is_some_and(|current| current.buffer.is_empty() && current.done.load(Ordering::SeqCst))
         {
             debug!("Finished current buffer");
+
             state.current = state.next.take();
             state.next = None;
+            state.current_progress_samples = 0;
 
             let _ = event_tx.send(BackendEvent::Finished);
         } else if state
@@ -326,6 +346,8 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
 struct DataCallbackState {
     current: Option<DataCallbackBuffer>,
     next: Option<DataCallbackBuffer>,
+
+    current_progress_samples: usize,
 }
 
 enum DataCallbackMessage {
