@@ -46,7 +46,8 @@ fun InspectPane(
                     isSettingsVisible = !isSettingsVisible
                 },
                 onPlayEntity = { entityId ->
-                    core.play(entityId)
+//                    core.play(entityId)
+                    core.queueFront(entityId)
                 },
                 onInspectEntity = { entityId ->
                     onNavigate(EntityRoute(entityId))

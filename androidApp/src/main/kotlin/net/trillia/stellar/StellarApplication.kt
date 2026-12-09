@@ -15,6 +15,7 @@ class StellarApplication : Application() {
 
     var devicesManager = DevicesManager()
     var schemaManager = SchemaManager()
+    val playerManager = PlayerManager()
     val convertNotificationManager = ConvertNotificationManager()
 
     override fun attachBaseContext(base: Context) {
@@ -34,6 +35,7 @@ class StellarApplication : Application() {
                     profile = "default",
                     devicesChangeHandler = devicesManager,
                     schemaChangeHandler = schemaManager,
+                    playerEventHandler = playerManager,
                     convertNotificationHandler = convertNotificationManager,
                 )
             coreReady.value = true

@@ -17,6 +17,7 @@ fun main(args: Array<String>) =
 
         val devicesManager = DevicesManager()
         val schemaManager = SchemaManager()
+        val playerManager = PlayerManager()
         val convertNotificationManager = ConvertNotificationManager()
 
         val profile = resolveProfile(args)
@@ -27,6 +28,7 @@ fun main(args: Array<String>) =
                     profile = profile,
                     devicesChangeHandler = devicesManager,
                     schemaChangeHandler = schemaManager,
+                    playerEventHandler = playerManager,
                     convertNotificationHandler = convertNotificationManager,
                 )
             } catch (e: CoreException) {

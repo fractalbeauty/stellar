@@ -117,7 +117,7 @@ fun Mainframe(
             }
         },
     ) {
-        Topbar()
+        Topbar(core = core)
         Row {
             Sidebar(schemaManager, currentRoute = currentRoute, onNavigate = handleNavigate)
 
@@ -281,14 +281,17 @@ fun Modifier.rightBorder(
 }
 
 @Composable
-fun Topbar() =
+fun Topbar(core: Core) =
     Row(
         Modifier
             .fillMaxWidth()
             .height(60.dp)
             .background(AppColors.PaneSurface)
             .bottomBorder(1.dp, AppColors.LightLine),
-    ) { }
+    ) {
+        Button("prev", onClick = { core.skipPrevious() })
+        Button("next", onClick = { core.skipNext() })
+    }
 
 @Composable
 fun Sidebar(
