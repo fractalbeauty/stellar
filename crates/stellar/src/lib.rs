@@ -3,7 +3,9 @@ pub mod error;
 pub mod file_dialog;
 
 pub use stellar_graph as graph;
+pub use stellar_import as import;
 pub use stellar_log as log;
+pub use stellar_player as player;
 pub use stellar_sync as sync;
 
 use stellar_sync::PublicKey;
