@@ -20,7 +20,7 @@ use stellar_import::import::{ImportEventHandler, ImportTask};
 use stellar_import::ports::{ImportDatabaseAdapter, ImportSchemaPort};
 use stellar_import::rules::Rules;
 use stellar_log::LogGuard;
-use stellar_player::player::PlayerTask;
+use stellar_player::player::{PlayerEventHandler, PlayerTask};
 use stellar_player::ports::{PlayerPeersPort, PlayerResourcesAdapter};
 use stellar_sync::devices::DevicesState;
 use stellar_sync::peers::{
@@ -49,7 +49,6 @@ pub struct Core {
     endpoint_id: EndpointId,
     author: AuthorId,
 
-    devices_change_handler: Arc<dyn DevicesChangeHandler>,
     schema_change_handler: Arc<dyn SchemaChangeHandler>,
 
     #[allow(unused)]
@@ -63,6 +62,7 @@ impl Core {
         profile: String,
         devices_change_handler: Arc<dyn DevicesChangeHandler>,
         schema_change_handler: Arc<dyn SchemaChangeHandler>,
+        player_event_handler: Arc<dyn PlayerEventHandler>,
         convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
     ) -> Result<Arc<Self>, CoreError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -80,6 +80,7 @@ impl Core {
                         core_tx,
                         devices_change_handler,
                         schema_change_handler,
+                        player_event_handler,
                         convert_notification_handler,
                     )
                 }));
@@ -130,6 +131,46 @@ impl Core {
             .ok_or_else(|| core_error!("Playback is unavailable"))?;
 
         player.play(entity)?;
+        Ok(())
+    }
+
+    pub fn queue_front(&self, entity: EntityId) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.queue_front(entity)?;
+        Ok(())
+    }
+
+    pub fn queue_back(&self, entity: EntityId) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.queue_back(entity)?;
+        Ok(())
+    }
+
+    pub fn skip_next(&self) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.skip_next()?;
+        Ok(())
+    }
+
+    pub fn skip_previous(&self) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.skip_previous()?;
         Ok(())
     }
 
@@ -768,6 +809,7 @@ fn run_core_thread(
     core_tx: oneshot::Sender<Core>,
     devices_change_handler: Arc<dyn DevicesChangeHandler>,
     schema_change_handler: Arc<dyn SchemaChangeHandler>,
+    player_event_handler: Arc<dyn PlayerEventHandler>,
     convert_notification_handler: Arc<dyn ConvertNotificationHandler>,
 ) -> Result<(), anyhow::Error> {
     debug!(
@@ -877,6 +919,7 @@ fn run_core_thread(
             Arc::new(CorePlayerPeersAdapter {
                 peers: peers.clone(),
             }),
+            player_event_handler,
         ) {
             Ok(player) => Some(player),
             Err(error) => {
@@ -925,7 +968,6 @@ fn run_core_thread(
             devices,
             endpoint_id,
             author,
-            devices_change_handler,
             schema_change_handler,
             log_guard,
         };

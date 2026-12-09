@@ -10,6 +10,7 @@ use stellar::{
         CoreRelation, DevicesChangeHandler, SchemaChangeHandler,
     },
     graph::entity::{AttributeKind, EntityId, Value},
+    player::player::{PlayerEventHandler, PlayerState},
     sync::{EndpointId, devices::DevicesState, schema::Schema},
 };
 
@@ -73,6 +74,7 @@ async fn main() {
         profile,
         Arc::new(TuiDevicesChangeHandler),
         Arc::new(TuiSchemaChangeHandler),
+        Arc::new(TuiPlayerEventHandler),
         convert_notification_handler.clone(),
     )
     .await
@@ -134,10 +136,6 @@ async fn main() {
         core.play(entity).expect("Should start playback");
     }
 
-    if let Some(convert_library_to_endpoint) = cli.convert_library_to {
-        //TODO
-    }
-
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -189,6 +187,13 @@ struct TuiSchemaChangeHandler;
 impl SchemaChangeHandler for TuiSchemaChangeHandler {
     fn on_change(&self, schema: Schema) {
         tracing::debug!("TuiSchemaChangeHandler on_change, schema: {schema:?}");
+    }
+}
+
+struct TuiPlayerEventHandler;
+impl PlayerEventHandler for TuiPlayerEventHandler {
+    fn on_state_change(&self, state: PlayerState) {
+        tracing::debug!("TuiPlayerEventHandler on_state_change, state: {state:?}");
     }
 }
 
