@@ -310,6 +310,8 @@ fun Topbar(
     ) {
         Button("prev", onClick = { core.skipPrevious() })
         Button("next", onClick = { core.skipNext() })
+        Button("pause", onClick = { core.pause() })
+        Button("resume", onClick = { core.unpause() })
         Text("  progress: ${formatDuration(progress)}")
 //        Text("progress: $progress")
         Text("  state: $state")

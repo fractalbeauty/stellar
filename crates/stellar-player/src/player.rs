@@ -42,6 +42,8 @@ enum PlayerMessage {
     QueueBack { entity: EntityId },
     SkipNext,
     SkipPrevious,
+    Pause,
+    Unpause,
 }
 
 impl PlayerTask {
@@ -162,6 +164,22 @@ impl PlayerTask {
         Ok(())
     }
 
+    pub fn pause(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::Pause)
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
+    pub fn unpause(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(PlayerMessage::Unpause)
+            .map_err(|_| anyhow::anyhow!("Failed to send, player task has been dropped"))?;
+
+        Ok(())
+    }
+
     pub fn progress_seconds(&self) -> f64 {
         self.progress_seconds.load(Ordering::Relaxed)
     }
@@ -265,6 +283,20 @@ impl Player {
                 self.queue.skip_previous();
 
                 self.update_backend().await?;
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::Pause => {
+                self.backend.pause()?;
+
+                self.handle_state_change();
+
+                Ok(())
+            }
+            PlayerMessage::Unpause => {
+                self.backend.unpause()?;
+
                 self.handle_state_change();
 
                 Ok(())
@@ -439,6 +471,14 @@ mod test {
         }
 
         fn play_next(&self, _path: PathBuf) -> Result<(), anyhow::Error> {
+            unimplemented!()
+        }
+
+        fn pause(&self) -> Result<(), anyhow::Error> {
+            unimplemented!()
+        }
+
+        fn unpause(&self) -> Result<(), anyhow::Error> {
             unimplemented!()
         }
     }

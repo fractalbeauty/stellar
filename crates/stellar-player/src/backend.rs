@@ -23,6 +23,8 @@ use tracing::{debug, error, warn};
 pub trait Backend: Send + Sync {
     fn play(&self, path: PathBuf) -> Result<(), anyhow::Error>;
     fn play_next(&self, path: PathBuf) -> Result<(), anyhow::Error>;
+    fn pause(&self) -> Result<(), anyhow::Error>;
+    fn unpause(&self) -> Result<(), anyhow::Error>;
 }
 
 #[derive(Debug)]
@@ -40,12 +42,14 @@ pub struct CpalBackendTask {
 pub enum CpalBackendMessage {
     Play { path: PathBuf },
     PlayNext { path: PathBuf },
+    Pause,
+    Unpause,
 }
 
 impl CpalBackendTask {
     pub fn spawn(
         cancellation_token: CancellationToken,
-        event_tx: mpsc::UnboundedSender<BackendEvent>,
+        backend_event_tx: mpsc::UnboundedSender<BackendEvent>,
         progress_seconds: Arc<AtomicF64>,
     ) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
@@ -54,17 +58,9 @@ impl CpalBackendTask {
             anyhow::bail!("No output devices available");
         };
 
-        let supported_output_configs = device
-            .supported_output_configs()
-            .context("Failed to get supported output configs")?;
-
-        let output_config_range = supported_output_configs
-            .max_by(|a, b| a.cmp_default_heuristics(b))
-            .ok_or_else(|| anyhow::anyhow!("Failed to choose output config"))?;
-
-        let output_config = output_config_range
-            .try_with_standard_sample_rate()
-            .unwrap_or_else(|| output_config_range.with_max_sample_rate());
+        let output_config = device
+            .default_output_config()
+            .context("Failed to get default output config")?;
 
         debug!(
             channels = output_config.channels(),
@@ -79,77 +75,126 @@ impl CpalBackendTask {
 
         let samples_per_second = sample_rate as f64 * channels as f64;
 
-        let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (data_event_tx, data_event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (data_message_tx, data_message_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let error_callback = |err| error!(?err, "cpal error");
 
         let stream = match output_config.sample_format() {
             SampleFormat::I8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i8>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<i8>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::I16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i16>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<i16>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::I32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i32>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<i32>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::I64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<i64>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<i64>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::U8 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u8>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<u8>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::U16 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u16>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<u16>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::U32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u32>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<u32>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::U64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<u64>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<u64>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::F32 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f32>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<f32>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             SampleFormat::F64 => device.build_output_stream(
                 output_config.config(),
-                make_data_callback::<f64>(data_rx, event_tx, progress_seconds, samples_per_second),
+                make_data_callback::<f64>(
+                    data_message_rx,
+                    data_event_tx,
+                    progress_seconds.clone(),
+                    samples_per_second,
+                ),
                 error_callback,
                 None,
             )?,
             other => anyhow::bail!("Unsupported sample format: {other:?}"),
         };
 
-        stream.play().context("Failed to start stream")?;
-
-        let (message_tx, message_rx) = mpsc::unbounded_channel();
+        let (backend_message_tx, backend_message_rx) = mpsc::unbounded_channel();
 
         tokio::spawn({
             let cancellation_token = cancellation_token.clone();
@@ -158,10 +203,14 @@ impl CpalBackendTask {
 
                 let mut backend = CpalBackend {
                     stream,
-                    data_tx,
+                    data_message_tx,
+                    data_event_rx,
                     sample_rate,
                     channels,
-                    message_rx,
+                    backend_message_rx,
+                    backend_event_tx,
+                    progress_seconds,
+                    is_paused: false,
                 };
 
                 let result = backend.run(cancellation_token).await;
@@ -176,7 +225,7 @@ impl CpalBackendTask {
 
         Ok(Self {
             cancellation_token,
-            message_tx,
+            message_tx: backend_message_tx,
         })
     }
 
@@ -202,24 +251,50 @@ impl Backend for CpalBackendTask {
 
         Ok(())
     }
+
+    fn pause(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(CpalBackendMessage::Pause)
+            .map_err(|_| anyhow::anyhow!("Failed to send, cpal backend task has been dropped"))?;
+
+        Ok(())
+    }
+
+    fn unpause(&self) -> Result<(), anyhow::Error> {
+        self.message_tx
+            .send(CpalBackendMessage::Unpause)
+            .map_err(|_| anyhow::anyhow!("Failed to send, cpal backend task has been dropped"))?;
+
+        Ok(())
+    }
 }
 
 /// Owned state for the cpal backend task
 struct CpalBackend {
     stream: Stream,
-    data_tx: mpsc::UnboundedSender<DataCallbackMessage>,
+    data_message_tx: mpsc::UnboundedSender<DataCallbackMessage>,
+    data_event_rx: mpsc::UnboundedReceiver<DataCallbackEvent>,
     sample_rate: usize,
     channels: usize,
-    message_rx: mpsc::UnboundedReceiver<CpalBackendMessage>,
+    backend_event_tx: mpsc::UnboundedSender<BackendEvent>,
+    backend_message_rx: mpsc::UnboundedReceiver<CpalBackendMessage>,
+    progress_seconds: Arc<AtomicF64>,
+    is_paused: bool,
 }
 
 impl CpalBackend {
     async fn run(&mut self, cancellation_token: CancellationToken) -> Result<(), anyhow::Error> {
         loop {
             tokio::select! {
-                Some(message) = self.message_rx.recv() => {
-                    if let Err(error) = self.handle_message(message) {
-                        error!(?error, "Failed to handle message");
+                Some(message) = self.backend_message_rx.recv() => {
+                    if let Err(error) = self.handle_backend_message(message) {
+                        error!(?error, "Failed to handle backend message");
+                    }
+                }
+
+                Some(event) = self.data_event_rx.recv() => {
+                    if let Err(error) = self.handle_data_event(event) {
+                        error!(?error, "Failed to handle data callback event");
                     }
                 }
 
@@ -233,13 +308,13 @@ impl CpalBackend {
         Ok(())
     }
 
-    fn handle_message(&mut self, message: CpalBackendMessage) -> Result<(), anyhow::Error> {
+    fn handle_backend_message(&mut self, message: CpalBackendMessage) -> Result<(), anyhow::Error> {
         match message {
             CpalBackendMessage::Play { path } => {
                 let (consumer, done, thread) =
                     crate::decode::spawn_decode(path, self.sample_rate, self.channels)?;
 
-                self.data_tx
+                self.data_message_tx
                     .send(DataCallbackMessage::PlayNow {
                         buffer: DataCallbackBuffer {
                             buffer: consumer,
@@ -248,12 +323,20 @@ impl CpalBackend {
                         },
                     })
                     .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
+
+                if !self.is_paused {
+                    self.stream.play()?;
+                } else {
+                    // If the stream is paused, reset progress.
+                    // If the stream is playing, the data callback will update progress next time it runs.
+                    self.progress_seconds.store(0.0, Ordering::Relaxed);
+                }
             }
             CpalBackendMessage::PlayNext { path } => {
                 let (consumer, done, thread) =
                     crate::decode::spawn_decode(path, self.sample_rate, self.channels)?;
 
-                self.data_tx
+                self.data_message_tx
                     .send(DataCallbackMessage::PlayNext {
                         buffer: DataCallbackBuffer {
                             buffer: consumer,
@@ -262,16 +345,42 @@ impl CpalBackend {
                         },
                     })
                     .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
+
+                if !self.is_paused {
+                    self.stream.play()?;
+                }
+            }
+            CpalBackendMessage::Pause => {
+                self.stream.pause()?;
+                self.is_paused = true;
+            }
+            CpalBackendMessage::Unpause => {
+                self.stream.play()?;
+                self.is_paused = false;
             }
         }
 
         Ok(())
     }
+
+    fn handle_data_event(&mut self, event: DataCallbackEvent) -> Result<(), anyhow::Error> {
+        match event {
+            DataCallbackEvent::Finished { has_more } => {
+                self.backend_event_tx.send(BackendEvent::Finished)?;
+
+                if !has_more {
+                    self.stream.pause()?;
+                }
+
+                Ok(())
+            }
+        }
+    }
 }
 
 fn make_data_callback<T: Sample + FromSample<f32>>(
     mut rx: mpsc::UnboundedReceiver<DataCallbackMessage>,
-    event_tx: mpsc::UnboundedSender<BackendEvent>,
+    event_tx: mpsc::UnboundedSender<DataCallbackEvent>,
     progress_seconds: Arc<AtomicF64>,
     samples_per_second: f64,
 ) -> impl FnMut(&mut [T], &OutputCallbackInfo) {
@@ -332,7 +441,9 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             state.next = None;
             state.current_progress_samples = 0;
 
-            let _ = event_tx.send(BackendEvent::Finished);
+            let _ = event_tx.send(DataCallbackEvent::Finished {
+                has_more: state.current.is_some(),
+            });
         } else if state
             .current
             .as_ref()
@@ -353,6 +464,14 @@ struct DataCallbackState {
 enum DataCallbackMessage {
     PlayNow { buffer: DataCallbackBuffer },
     PlayNext { buffer: DataCallbackBuffer },
+}
+
+enum DataCallbackEvent {
+    /// Sent when the data callback finishes the current buffer.
+    Finished {
+        /// Whether there is another buffer to play next.
+        has_more: bool,
+    },
 }
 
 struct DataCallbackBuffer {

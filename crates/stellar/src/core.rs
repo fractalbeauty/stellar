@@ -134,6 +134,26 @@ impl Core {
         Ok(())
     }
 
+    pub fn pause(&self) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.pause()?;
+        Ok(())
+    }
+
+    pub fn unpause(&self) -> Result<(), CoreError> {
+        let player = self
+            .player
+            .as_ref()
+            .ok_or_else(|| core_error!("Playback is unavailable"))?;
+
+        player.unpause()?;
+        Ok(())
+    }
+
     pub fn queue_front(&self, entity: EntityId) -> Result<(), CoreError> {
         let player = self
             .player
