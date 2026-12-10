@@ -324,12 +324,12 @@ impl CpalBackend {
                     })
                     .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
 
-                if !self.is_paused {
-                    self.stream.play()?;
-                } else {
+                if self.is_paused {
                     // If the stream is paused, reset progress.
                     // If the stream is playing, the data callback will update progress next time it runs.
                     self.progress_seconds.store(0.0, Ordering::Relaxed);
+                } else {
+                    self.ensure_playing()?;
                 }
             }
             CpalBackendMessage::PlayNext { path } => {
@@ -347,15 +347,23 @@ impl CpalBackend {
                     .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
 
                 if !self.is_paused {
-                    self.stream.play()?;
+                    self.ensure_playing()?;
                 }
             }
             CpalBackendMessage::Pause => {
-                self.stream.pause()?;
-                self.is_paused = true;
+                if !self.is_paused {
+                    // Start fading out in the data callback. When the fade finishes, it sends
+                    // DataCallbackEvent::FadeOutFinished so we can pause the output stream.
+                    self.data_message_tx
+                        .send(DataCallbackMessage::FadeOut)
+                        .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
+
+                    self.is_paused = true;
+                }
             }
             CpalBackendMessage::Unpause => {
-                self.stream.play()?;
+                self.ensure_playing()?;
+
                 self.is_paused = false;
             }
         }
@@ -365,7 +373,7 @@ impl CpalBackend {
 
     fn handle_data_event(&mut self, event: DataCallbackEvent) -> Result<(), anyhow::Error> {
         match event {
-            DataCallbackEvent::Finished { has_more } => {
+            DataCallbackEvent::BufferFinished { has_more } => {
                 self.backend_event_tx.send(BackendEvent::Finished)?;
 
                 if !has_more {
@@ -374,7 +382,32 @@ impl CpalBackend {
 
                 Ok(())
             }
+            DataCallbackEvent::FadeOutFinished => {
+                // If we're still paused, pause the output stream
+                if self.is_paused {
+                    tracing::debug!(
+                        "Received DataCallbackEvent::FadeOutFinished, pausing output stream"
+                    );
+
+                    self.stream.pause()?;
+                } else {
+                }
+
+                Ok(())
+            }
         }
+    }
+
+    fn ensure_playing(&mut self) -> Result<(), anyhow::Error> {
+        // Play the output stream
+        self.stream.play()?;
+
+        // Start fading in in the data callback
+        self.data_message_tx
+            .send(DataCallbackMessage::FadeIn)
+            .map_err(|_| anyhow::anyhow!("Failed to send, data callback dropped"))?;
+
+        Ok(())
     }
 }
 
@@ -391,6 +424,13 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
         current_progress_samples: 0,
     };
 
+    // Fade takes `PAUSE_UNPAUSE_FADE_SECONDS` to change from 0 to 1
+    let fade_samples_total = (FADE_SECONDS * samples_per_second) as usize;
+    // Set to the max when fading in and zero when fading out
+    let mut fade_samples_target = fade_samples_total;
+    // Start at zero and fade in when first playing
+    let mut fade_samples_current = 0;
+
     move |output_buffer, _| {
         // Handle messages
         while let Ok(message) = rx.try_recv() {
@@ -402,6 +442,14 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
                 DataCallbackMessage::PlayNext { buffer } => {
                     state.next = Some(buffer);
                 }
+                DataCallbackMessage::FadeIn => {
+                    // Start fading in by setting the target to the max
+                    fade_samples_target = fade_samples_total;
+                }
+                DataCallbackMessage::FadeOut => {
+                    // Start fading out by setting the target to zero
+                    fade_samples_target = 0;
+                }
             }
         }
 
@@ -412,11 +460,42 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             let mut samples = 0;
 
             for output_sample in output_buffer {
-                let Some(buffer_sample) = buffer_iter.next() else {
-                    break;
+                let buffer_sample = match buffer_iter.next() {
+                    Some(buffer_sample) => {
+                        samples += 1;
+                        buffer_sample
+                    }
+                    None => {
+                        // Fill with 0's to overwrite the previous data
+                        0.0
+                    }
                 };
+
+                // Calculate multiplier from fading in/out
+                let fade_multiplier = fade_samples_current as f32 / fade_samples_total as f32;
+
+                if fade_samples_current < fade_samples_target {
+                    // Fading in
+                    fade_samples_current += 1;
+
+                    if fade_samples_current == fade_samples_target {
+                        tracing::debug!("Finished fading in");
+                    }
+                } else if fade_samples_current > fade_samples_target {
+                    // Fading out
+                    fade_samples_current -= 1;
+
+                    if fade_samples_current == fade_samples_target {
+                        tracing::debug!(
+                            "Finished fading out, sending DataCallbackEvent::FadeOutFinished"
+                        );
+                        let _ = event_tx.send(DataCallbackEvent::FadeOutFinished);
+                    }
+                }
+
+                let buffer_sample = buffer_sample * fade_multiplier;
+
                 *output_sample = Sample::from_sample(buffer_sample);
-                samples += 1;
             }
 
             // Update progress
@@ -441,7 +520,7 @@ fn make_data_callback<T: Sample + FromSample<f32>>(
             state.next = None;
             state.current_progress_samples = 0;
 
-            let _ = event_tx.send(DataCallbackEvent::Finished {
+            let _ = event_tx.send(DataCallbackEvent::BufferFinished {
                 has_more: state.current.is_some(),
             });
         } else if state
@@ -464,14 +543,17 @@ struct DataCallbackState {
 enum DataCallbackMessage {
     PlayNow { buffer: DataCallbackBuffer },
     PlayNext { buffer: DataCallbackBuffer },
+    FadeIn,
+    FadeOut,
 }
 
 enum DataCallbackEvent {
     /// Sent when the data callback finishes the current buffer.
-    Finished {
+    BufferFinished {
         /// Whether there is another buffer to play next.
         has_more: bool,
     },
+    FadeOutFinished,
 }
 
 struct DataCallbackBuffer {
@@ -479,3 +561,6 @@ struct DataCallbackBuffer {
     done: Arc<AtomicBool>,
     thread: Thread,
 }
+
+/// How long to fade in/out when starting/pausing, in seconds.
+const FADE_SECONDS: f64 = 0.01;
